@@ -1,0 +1,177 @@
+"""W4 g32 symmetric quantization (4.5 bit/weight) for the routed experts.
+
+Format (per expert, fixed byte record inside one file per layer)
+---------------------------------------------------------------
+* symmetric, group size 32 along ``in_features``: one fp16 scale per 32 weights
+  (``scale = amax / 7``); int4 two's-complement in [-8, 7], packed two per
+  uint8, **low nibble = even column, high nibble = odd column**.
+* record = gate_proj, up_proj, down_proj, each as
+  ``packed [rows, cols//2] uint8`` followed by ``scales [rows, cols//32] fp16``.
+  With hidden=2560, inter=768, group=32 every matrix is 1,105,920 bytes and an
+  expert is 3,317,760 bytes (BF16 was 11,796,480).
+* one file per layer: ``q4/layer_XX.q4`` = 512 expert records back to back
+  (1.70 GB), plus ``q4/meta.json`` describing the layout.  Reading expert E of
+  layer L is ``seek(E * expert_bytes); read(expert_bytes)``.
+"""
+from __future__ import annotations
+
+import json
+import os
+from typing import Dict, Optional, Tuple
+
+import torch
+
+GROUP = 32
+QMAX = 7
+MATRICES = (("gate_proj", "inter", "hidden"), ("up_proj", "inter", "hidden"), ("down_proj", "hidden", "inter"))
+
+
+# --------------------------------------------------------------------------
+# matrix <-> packed bytes
+# --------------------------------------------------------------------------
+def pack_matrix(w: torch.Tensor, group: int = GROUP) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Quantize a ``[rows, cols]`` matrix (any float dtype) -> (packed uint8, scales fp16)."""
+    if w.dim() != 2:
+        raise ValueError(f"expected 2-D matrix, got {tuple(w.shape)}")
+    rows, cols = w.shape
+    if cols % group:
+        raise ValueError(f"cols={cols} not divisible by group={group}")
+    x = w.float().reshape(rows, cols // group, group)
+    scale = (x.abs().amax(-1) / QMAX).clamp(min=1e-6)  # [rows, cols//group]
+    q = torch.round(x / scale.unsqueeze(-1)).clamp(-8, 7).to(torch.int8).reshape(rows, cols)
+    u = (q & 0x0F).to(torch.uint8)
+    packed = (u[:, 0::2] | (u[:, 1::2] << 4)).contiguous()
+    return packed, scale.to(torch.float16).contiguous()
+
+
+def unpack_matrix(packed: torch.Tensor, scales: torch.Tensor, group: int = GROUP,
+                  dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    """Inverse of :func:`pack_matrix`."""
+    rows = packed.shape[0]
+    cols = packed.shape[1] * 2
+    lo = (packed & 0x0F).to(torch.int8)
+    hi = ((packed >> 4) & 0x0F).to(torch.int8)
+    q = torch.stack([lo, hi], dim=-1).reshape(rows, cols)
+    q = torch.where(q > 7, q - 16, q).to(torch.float32)
+    w = q.reshape(rows, cols // group, group) * scales.float().unsqueeze(-1)
+    return w.reshape(rows, cols).to(dtype)
+
+
+# --------------------------------------------------------------------------
+# layout (bytes offsets) for one expert record
+# --------------------------------------------------------------------------
+def make_layout(hidden: int = 2560, inter: int = 768, group: int = GROUP,
+                experts: int = 512) -> dict:
+    mats = []
+    off = 0
+    for name, r, c in MATRICES:
+        rows = inter if r == "inter" else hidden
+        cols = inter if c == "inter" else hidden
+        if cols % group:
+            raise ValueError(f"{name}: cols={cols} not divisible by group={group}")
+        pbytes = rows * (cols // 2)
+        sbytes = rows * (cols // group) * 2
+        mats.append({
+            "name": name, "rows": rows, "cols": cols,
+            "packed_off": off, "packed_bytes": pbytes,
+            "scales_off": off + pbytes, "scales_bytes": sbytes,
+        })
+        off += pbytes + sbytes
+    return {"hidden": hidden, "inter": inter, "group": group, "experts": experts,
+            "matrices": mats, "expert_bytes": off}
+
+
+def save_layout(layout: dict, q4_dir: str) -> None:
+    os.makedirs(q4_dir, exist_ok=True)
+    with open(os.path.join(q4_dir, "meta.json"), "w", encoding="utf-8") as f:
+        json.dump(layout, f, indent=2)
+
+
+def load_layout(q4_dir: str) -> dict:
+    with open(os.path.join(q4_dir, "meta.json"), "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+# --------------------------------------------------------------------------
+# expert <-> record bytes
+# --------------------------------------------------------------------------
+def quantize_expert(sw, layer: int, e: int, layout: dict, device: str = "cuda") -> bytes:
+    """Read expert (layer, e) from BF16 shards, return its quantized record bytes."""
+    buf = bytearray()
+    for m in layout["matrices"]:
+        key = f"model.layers.{layer}.mlp.experts.{e}.{m['name']}.weight"
+        w = sw.tensor(key).to(device)
+        if tuple(w.shape) != (m["rows"], m["cols"]):
+            raise ValueError(f"{key}: shape {tuple(w.shape)} != {(m['rows'], m['cols'])}")
+        p, s = pack_matrix(w, layout["group"])
+        buf += p.cpu().numpy().tobytes()
+        buf += s.cpu().numpy().tobytes()
+    if len(buf) != layout["expert_bytes"]:
+        raise AssertionError(f"record size {len(buf)} != {layout['expert_bytes']}")
+    return bytes(buf)
+
+
+def dequant_expert_from_record(rec: bytes, layout: dict,
+                               dtype: torch.dtype = torch.bfloat16,
+                               device: Optional[str] = None) -> Dict[str, torch.Tensor]:
+    """Decode one expert record -> {gate_proj/up_proj/down_proj: tensor [rows, cols]}."""
+    out = {}
+    g = layout["group"]
+    for m in layout["matrices"]:
+        rows, cols = m["rows"], m["cols"]
+        pb = rec[m["packed_off"]:m["packed_off"] + m["packed_bytes"]]
+        sb = rec[m["scales_off"]:m["scales_off"] + m["scales_bytes"]]
+        packed = torch.frombuffer(bytearray(pb), dtype=torch.uint8).reshape(rows, cols // 2)
+        scales = torch.frombuffer(bytearray(sb), dtype=torch.float16).reshape(rows, cols // g)
+        w = unpack_matrix(packed, scales, g, dtype=dtype)
+        out[m["name"]] = w.to(device) if device is not None else w
+    return out
+
+
+def read_expert_record(path: str, e: int, layout: dict) -> bytes:
+    eb = layout["expert_bytes"]
+    with open(path, "rb") as f:
+        f.seek(e * eb)
+        rec = f.read(eb)
+    if len(rec) != eb:
+        raise IOError(f"{path}: short read for expert {e} ({len(rec)} != {eb})")
+    return rec
+
+
+# --------------------------------------------------------------------------
+# whole layer / whole model
+# --------------------------------------------------------------------------
+def q4_layer_path(q4_dir: str, layer: int) -> str:
+    return os.path.join(q4_dir, f"layer_{layer:02d}.q4")
+
+
+def quantize_layer(layer: int, sw, q4_dir: str, layout: dict, device: str = "cuda",
+                   log=print, force: bool = False) -> str:
+    """Quantize all routed experts of ``layer`` into ``q4/layer_XX.q4``."""
+    os.makedirs(q4_dir, exist_ok=True)
+    path = q4_layer_path(q4_dir, layer)
+    n = layout["experts"]
+    expected = n * layout["expert_bytes"]
+    if (not force) and os.path.exists(path) and os.path.getsize(path) == expected:
+        log(f"  layer {layer:2d}: exists ({expected/1e9:.2f} GB), skip")
+        return path
+    tmp = path + ".tmp"
+    t0 = __import__("time").time()
+    with open(tmp, "wb", buffering=1024 * 1024) as f:
+        for e in range(n):
+            f.write(quantize_expert(sw, layer, e, layout, device=device))
+            if (e + 1) % 128 == 0:
+                el = __import__("time").time() - t0
+                log(f"  layer {layer:2d}: {e+1}/{n} experts  {el:.1f}s  ({(e+1)/el:.1f} exp/s)")
+    if os.path.getsize(tmp) != expected:
+        raise IOError(f"{tmp}: size {os.path.getsize(tmp)} != {expected}")
+    os.replace(tmp, path)
+    log(f"  layer {layer:2d}: done {expected/1e9:.2f} GB in {__import__('time').time()-t0:.1f}s -> {path}")
+    return path
+
+
+def quantize_model(sw, layers, q4_dir: str, layout: dict, device: str = "cuda",
+                   log=print, force: bool = False) -> None:
+    save_layout(layout, q4_dir)
+    for L in layers:
+        quantize_layer(L, sw, q4_dir, layout, device=device, log=log, force=force)

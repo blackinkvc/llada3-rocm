@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import copy
 import importlib
+import os
 import sys
 import time
 import types
@@ -38,11 +39,13 @@ import torch.nn as nn
 
 try:  # package import
     from .weights import ShardedWeights
+    from . import quant as _quant
 except ImportError:  # direct sys.path use (probe scripts)
     import os
 
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
     from llada3_rocm.weights import ShardedWeights  # type: ignore
+    from llada3_rocm import quant as _quant  # type: ignore
 
 
 DEFAULT_META_DIR = r"E:/LLaDA3-ROCm/weights/meta"
@@ -174,8 +177,11 @@ class ExpertLRU:
             self.lru.move_to_end(key)
             self.rt.stats.expert_hits += 1
             return
-        mod = self.rt.layers[layer_idx].mlp.experts[e]
-        self.rt._load_into(mod, self._prefix(layer_idx, e), kind="expert")
+        if self.rt.q4_dir is not None:
+            self.rt._load_expert_q4(layer_idx, e)
+        else:
+            mod = self.rt.layers[layer_idx].mlp.experts[e]
+            self.rt._load_into(mod, self._prefix(layer_idx, e), kind="expert")
         self.rt.stats.expert_misses += 1
         self.rt.stats.per_layer_experts.setdefault(layer_idx, set()).add(e)
         self.lru[key] = None
@@ -214,12 +220,16 @@ class StreamingLLaDA3:
         patch_moe: bool = True,
         install_hooks: bool = True,
         shard_names: Optional[List[str]] = None,
+        q4_dir: Optional[str] = None,
     ):
         self.meta_dir = meta_dir
         self.shard_dir = shard_dir or DEFAULT_SHARD_DIR
         self.device = torch.device(device)
         self.stats = StreamStats()
         self.sw = ShardedWeights(meta_dir, shard_dir=self.shard_dir)
+        self.q4_dir = q4_dir
+        self.q4_layout = _quant.load_layout(q4_dir) if q4_dir is not None else None
+        self._q4_fhs: Dict[str, object] = {}
         self._missing_shards = set()
         if shard_names is not None:
             # explicit shard subset (for partial-weight tests)
@@ -291,6 +301,39 @@ class StreamingLLaDA3:
             raise RuntimeError(
                 f"load mismatch for {ckpt_prefix}: missing={res.missing_keys[:4]} unexpected={res.unexpected_keys[:4]}"
             )
+
+    def _load_expert_q4(self, layer_idx: int, e: int) -> None:
+        """Materialise routed expert (layer_idx, e) from the W4 g32 layer file."""
+        assert self.q4_dir is not None and self.q4_layout is not None
+        path = _quant.q4_layer_path(self.q4_dir, layer_idx)
+        fh = self._q4_fhs.get(path)
+        if fh is None:
+            # verify the file upfront: a missing/partial q4 layer should fail loudly
+            expect = self.q4_layout["experts"] * self.q4_layout["expert_bytes"]
+            if os.path.getsize(path) != expect:
+                raise IOError(f"{path}: size {os.path.getsize(path)} != {expect}")
+            fh = open(path, "rb")
+            self._q4_fhs[path] = fh
+        eb = self.q4_layout["expert_bytes"]
+        fh.seek(e * eb)
+        rec = fh.read(eb)
+        if len(rec) != eb:
+            raise IOError(f"{path}: short read for expert {e}")
+        dq = _quant.dequant_expert_from_record(
+            rec, self.q4_layout, dtype=torch.bfloat16, device=self.device
+        )
+        sd = {f"{name}.weight": t for name, t in dq.items()}
+        mod = self.layers[layer_idx].mlp.experts[e]
+        res = mod.load_state_dict(sd, strict=False, assign=True)
+        if res.missing_keys or res.unexpected_keys:
+            raise RuntimeError(
+                f"q4 load mismatch layer {layer_idx} expert {e}: "
+                f"missing={res.missing_keys[:4]} unexpected={res.unexpected_keys[:4]}"
+            )
+        self.stats.reads += 1
+        self.stats.bytes_read += eb
+        self.stats.expert_reads += 1
+        self.stats.expert_bytes += eb
 
     # ---- per-layer streaming -------------------------------------------
     def _load_layer(self, i: int) -> None:
