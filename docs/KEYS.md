@@ -123,3 +123,23 @@ layer 2 (MoE KDA):
 - 数值 sanity：专家 `std≈0.028`，embedding `std≈0.019`，`lm_head std≈0.028`（bf16 正常范围）
 
 > 结论：**每专家独立张量、单张量 seek 读**在真实 shard 上成立；`*_conv1d_right` 只在双向（BiKDA/BD）路径使用，HF 的 AR `modeling_llada3_moe_vl.py` 只加载 `{q,k,v}_conv1d`。
+
+## 8. 分片 2 / 3 实测核对（2026-12-31 晚）
+
+- **shard 2**（10.00GiB，2717 张量）：层 3 剩余 389 个专家（层 3 合计 512：shard 1 的 123 + shard 2 的 389）+ 层 3 norm/gate/shared + **层 4 完整**（KDA MoE，512 专家）。层 3/4 键结构与层 2 完全一致（KDA 16 键 + 2 norm + gate[512,2560] + expert_bias F32[512] + shared 3 张量 + 专家 512×3）。
+- **shard 3**（10.00GiB，2710 张量）：层 4 最后 4 个专家 + **层 5（首个 Gated MLA）完整** + 层 6 前 376 个专家。
+
+**层 5（MLA）实测形状（与 `LLaDA3MoeMultiLatentAttention` 完全对应，`use_qkv_bias=False` 无 bias）**：
+
+```
+layer 5 (MoE Gated MLA):
+  attention.q_proj.weight               BF16 [6144, 2560]   # 32 heads × (128 nope + 64 rope)
+  attention.kv_a_proj_with_mqa.weight   BF16 [576, 2560]    # kv_lora 512 + rope 64
+  attention.kv_a_layernorm.weight       BF16 [512]          # RMSNorm over kv_lora
+  attention.kv_b_proj.weight            BF16 [8192, 512]    # 32 heads × (128 k_nope + 128 v)
+  attention.dense.weight                BF16 [2560, 4096]   # o_proj（命名为 dense）
+  attention.g_proj.weight               BF16 [32, 2560]     # head_wise sigmoid gate
+  （无 q_a/q_b/q_a_layernorm：q_lora_rank=None；无 A_log/dt_bias/conv1d：非 KDA）
+```
+
+MLA 层共 6 个 attention 键 + 2 norm + 与 MoE 层相同的 gate/shared/专家；层 5 张量总数 1549 = 512×3 + 4(mlp) + 2(norm) + 6(attn) + 1?（实为 512×3=1536 + gate 2 + shared 3 + norms 2 + attn 6 = 1549 ✓）。

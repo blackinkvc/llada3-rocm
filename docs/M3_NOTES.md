@@ -1,7 +1,8 @@
 # M3 进展笔记：真实权重 router-first 流式 AR
 
-> 状态：M3a 完成（shard 1 → 层 0–2 与 eager 参考逐位一致）。M3b（层 3–4）待 shard 2 完成；
-> M3c（层 5 的首个 MLA 层）待 shard 3；全量 42 层 + 路线 C 参考 logits 仍为 M3 硬门槛。
+> 状态：M3a/M3b 完成——shard 1–3 到位后，层 0–2（KDA dense + MoE）与层 0–5（含首个 **Gated MLA** 层 5）
+> 都与 eager 全量参考 logits **逐位一致**。剩余 shard 4–24 下载中（16 并发 ~110MB/s）；全量 42 层 +
+> 路线 C 参考 logits 仍为 M3 硬门槛。
 
 ## 1. 运行时设计（`src/llada3_rocm/stream_model.py`）
 
@@ -46,6 +47,16 @@
 
 注：只跑 3 层时生成文本当然是乱码（模型没跑完），对拍的是**同一子集**的 logits 是否逐位一致。
 
+`probe/m3_stream_real.py --layers 6`（shard 1–3：层 0–5 = 2 KDA dense + 3 KDA MoE + **1 Gated MLA**）
+与 `tests/test_stream_real.py::test_stream_matches_eager_layers_0_5_mla`：
+
+| 项 | 结果 |
+|---|---|
+| logits 对比（prefill 5 token + 2 步 greedy） | **max abs diff = 0**，7/7 top-1 一致，生成 token 相同 |
+| 参考模型 | 6 层全量 materialise（4 个 MoE 层×512 专家，GPU 26.79GB），官方 forward 0.10s |
+| 流式 | 7.76s（热态）；读 6.56GB/3 次 forward；MoE 层唯一专家数 47/42/40/39（每层满 512） |
+| 覆盖到的 MLA 细节 | `q_proj [6144,2560]`、`kv_a_proj_with_mqa [576,2560]`、`kv_a_layernorm [512]`、`kv_b_proj [8192,512]`、`dense [2560,4096]`、`g_proj [32,2560]`；RoPE `rope_interleave=True`（pair-interleaved）；KV 写入 `DynamicCache.update(..., layer_idx=5)`，与层 0–4 的 KDA recurrent state 同处一个 cache；mask 走 4D additive causal（eager） |
+
 ## 3. 环境事实
 
 - ComfyUI venv：transformers **5.22.1**（官方 modeling 按 4.56.2 写；实测导入/前向可用，
@@ -56,11 +67,17 @@
 
 ## 4. 下一步
 
-1. shard 2 下载完 → 层 0–4 对拍（新增一个 KDA MoE 层，结构同层 2）。
-2. shard 3（含**层 5 = 首个 Gated MLA**）→ 补 MLA 路径验证：
-   键形状（`q_proj/kv_a_proj_with_mqa/kv_b_proj/dense/g_proj` 等）、
-   RoPE `rope_interleave`、KV cache `DynamicCache.update(layer_idx=5)`、
-   KDA 层 0–4 的 `TrackedCache` 与 MLA KV 并存。
+1. ~~shard 2~~ ✅ 层 0–4 对拍（shard 2 完整后并入 6 层测试一起验证）。
+2. ~~shard 3（含层 5 = 首个 Gated MLA）~~ ✅ 见上表，MLA 路径已验证。
 3. 全量 24 分片（232.6GiB）下载完 → 42 层全量 AR：预计 BF16 约 4.24GB/token
    （E: 0.91GB/s → ~5s/token）；随后 M4（W4 量化放 C: NVMe）。
 4. 路线 C 参考 logits：租云机跑 SGLang fork 导 50 prompt top-k 到 `bench/ref_logits/`（M3 硬门槛）。
+
+## 5. 下载实测（hf-mirror）
+
+- 直连 huggingface.co 不通（代理 502/超时）；ModelScope **没有**此模型（inclusionAI 组织在魔搭只有 Ling 系列，
+  `api/v1/models/inclusionAI/LLaDA3.0-Air-Preview` 404）；hf-mirror.net 仅 ~0.55MB/s；aifasthub 只是 HF 页面镜像无直链。
+- **hf-mirror.com 是唯一有效源，速度由并发数决定**：单连接限速 ~6MB/s；8 并发 ~35MB/s；**16 并发 ~110MB/s**。
+  429 Too Many Requests 偶发（脚本会尊重 Retry-After 并拆半重试）。
+- 下载脚本加固（commit）：`head_size` 重试 6 次并回退用 `.part` 文件大小；chunk 级外层重试 4 次；
+  单个 shard 失败不让整个脚本退出（记录后在末尾 retry-pass）。

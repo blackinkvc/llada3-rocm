@@ -24,10 +24,27 @@ CHUNK = 64 * 1024 * 1024
 LOG_EVERY = 512 * 1024 * 1024
 
 
-def head_size(url, timeout=30):
-    req = urllib.request.Request(url, method="HEAD")
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return int(r.headers["Content-Length"])
+def head_size(url, dest_dir=None, timeout=30, tries=6):
+    """Content-Length via HEAD; the mirror occasionally stalls/times out -> retry.
+
+    Fallback: an existing `.part` file is pre-truncated to the full size, so its
+    size is a valid answer when HEAD keeps failing.
+    """
+    last = None
+    for k in range(tries):
+        try:
+            req = urllib.request.Request(url, method="HEAD")
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return int(r.headers["Content-Length"])
+        except Exception as e:  # noqa: BLE001
+            last = e
+            time.sleep(2 + 3 * k)
+    if dest_dir:
+        part = os.path.join(dest_dir, os.path.basename(url.split("/")[-1]) + ".part")
+        if os.path.exists(part) and os.path.getsize(part) > 0:
+            print(f"  [head_size] giving up ({last}); using .part size {os.path.getsize(part)}", flush=True)
+            return os.path.getsize(part)
+    raise last
 
 
 def fetch_range(url, start, end, timeout=45, depth=0):
@@ -43,7 +60,12 @@ def fetch_range(url, start, end, timeout=45, depth=0):
             return data
         except Exception as e:  # noqa: BLE001
             last = e
-            time.sleep(1.0 + attempt)
+            ra = 0
+            try:
+                ra = int(getattr(e, "headers", {}).get("Retry-After", 0) or 0)
+            except Exception:  # noqa: BLE001
+                ra = 0
+            time.sleep(min(30.0, max(1.0 + attempt, float(ra))))
     if end - start > 4 * 1024 * 1024 and depth < 3:
         mid = (start + end) // 2
         print(f"  split range {start}-{end} at {mid} after: {last}", flush=True)
@@ -57,7 +79,7 @@ def download_shard(name, dest_dir, endpoint, conns):
     final = os.path.join(dest_dir, name)
     part = final + ".part"
     done_file = part + ".done"
-    size = head_size(url)
+    size = head_size(url, dest_dir)
     if os.path.exists(final) and os.path.getsize(final) == size:
         print(f"[skip] {name} already complete ({size/1e9:.2f} GB)", flush=True)
         return
@@ -77,7 +99,17 @@ def download_shard(name, dest_dir, endpoint, conns):
 
     def work(item):
         idx, (s, e) = item
-        data = fetch_range(url, s, e)
+        for outer in range(4):
+            try:
+                data = fetch_range(url, s, e)
+                break
+            except Exception as ex:  # noqa: BLE001
+                if outer == 3:
+                    raise
+                wait = 5 + 5 * outer
+                print(f"  chunk {idx} failed ({type(ex).__name__}: {ex}); retry {outer + 1}/3 in {wait}s",
+                      flush=True)
+                time.sleep(wait)
         with lock:
             fh.seek(s)
             fh.write(data)
@@ -114,9 +146,24 @@ def main():
     ap.add_argument("--total", type=int, default=24)
     args = ap.parse_args()
     os.makedirs(args.dest, exist_ok=True)
+    failed = []
     for i in args.shards:
         name = f"model-{i:05d}-of-{args.total:05d}.safetensors"
-        download_shard(name, args.dest, args.endpoint, args.conns)
+        try:
+            download_shard(name, args.dest, args.endpoint, args.conns)
+        except KeyboardInterrupt:
+            raise
+        except BaseException as ex:  # noqa: BLE001 - keep going, retry pass below
+            print(f"[fail] {name}: {type(ex).__name__}: {ex}", flush=True)
+            failed.append(i)
+    if failed:
+        print(f"[retry-pass] {failed}", flush=True)
+        for i in failed:
+            name = f"model-{i:05d}-of-{args.total:05d}.safetensors"
+            try:
+                download_shard(name, args.dest, args.endpoint, args.conns)
+            except Exception as ex:  # noqa: BLE001
+                print(f"[fail-final] {name}: {type(ex).__name__}: {ex}", flush=True)
 
 
 if __name__ == "__main__":
