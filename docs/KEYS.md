@@ -79,3 +79,47 @@ model.layers.N.mlp.experts.{0..511}.down_proj.weight  # [2560, 768]
 | 全部路由专家（20,480 个，120.8B 参） | 225 GiB | 68.0 GB |
 | 其余全部（~3.5B 参，含视觉/p_head/correction） | 7.0 GB | 7.0 GB（保 BF16） |
 | 合计 | 232.6 GiB | ~75 GB |
+
+## 7. 实测核对（2026-12-31，分片 1 真实 header + 读取器验证）
+
+分片 1（`model-00001-of-00024.safetensors`，10.00 GiB，2336 张量：BF16×2315、F32×21）包含层 0–2 全部、层 3 的前 123 个专家，以及非层张量：
+
+| 类别 | 张量数 | 体积 | 备注 |
+|---|---|---|---|
+| 层 0–3 路由专家 | 1903 | 6.97 GiB | 层 2 完整 512 专家 + 层 3 前 123 个（每人 3 张量） |
+| `model.visual.*` | 329 | 0.77 GiB | ViT，AR 路径忽略（与 index 的 331 相差 2 个在别的分片） |
+| 层 0–3 attention | 64 | 0.47 GiB | 每层 16 个键（KDA） |
+| dense/共享专家/路由 | 11 | 0.19 GiB | 含层 2 的 gate/expert_bias/共享专家 |
+| `lm_head.weight` / `model.word_embeddings.weight` | 各 1 | **804.8 MB** | BF16 `[157184, 2560]` |
+| correction_head / p_head / linear_proj | 16 | 0.05 GiB | AR 忽略 |
+
+**实测形状（与 config 完全一致）**：
+
+```
+layer 0/1 (dense KDA):
+  attention.A_log             F32  [32]
+  attention.dt_bias           F32  [4096]
+  attention.b_proj.weight     BF16 [32, 2560]        # beta 低秩
+  attention.f_proj.weight     BF16 [4096, 2560]
+  attention.g_proj.weight     BF16 [4096, 2560]
+  attention.q/k/v_proj.weight BF16 [4096, 2560]      # 4096 = 32 heads × 128
+  attention.o_proj.weight     BF16 [2560, 4096]
+  attention.o_norm.weight     BF16 [128]
+  attention.{q,k,v}_conv1d.weight        BF16 [4096, 1, 4]
+  attention.{q,k,v}_conv1d_right.weight  BF16 [4096, 1, 3]   ← HF AR modeling 不用（BiKDA 专用）
+  mlp.{gate,up}_proj.weight   BF16 [6144, 2560];  mlp.down_proj.weight BF16 [2560, 6144]
+
+layer 2 (MoE KDA):
+  mlp.gate.weight             BF16 [512, 2560]       # router
+  mlp.gate.expert_bias        F32  [512]
+  mlp.shared_experts.{gate,up}_proj.weight BF16 [768, 2560]; down [2560, 768]
+  mlp.experts.{0..511}.{gate,up}_proj.weight BF16 [768, 2560]  # 3.93 MB
+  mlp.experts.{0..511}.down_proj.weight      BF16 [2560, 768]  # 3.93 MB
+```
+
+**读取器实测**（`src/llada3_rocm/weights.py`，E: 盘 exFAT，页缓存偏热）：
+- 单个专家张量 3.93MB：读 1.6ms（热页缓存）；8 专家×3 张量 = 24 次读共 152ms（约 620 MB/s）
+- 21MB 的 `q_proj`：7.5ms；805MB 的 embedding / lm_head：约 0.31s
+- 数值 sanity：专家 `std≈0.028`，embedding `std≈0.019`，`lm_head std≈0.028`（bf16 正常范围）
+
+> 结论：**每专家独立张量、单张量 seek 读**在真实 shard 上成立；`*_conv1d_right` 只在双向（BiKDA/BD）路径使用，HF 的 AR `modeling_llada3_moe_vl.py` 只加载 `{q,k,v}_conv1d`。

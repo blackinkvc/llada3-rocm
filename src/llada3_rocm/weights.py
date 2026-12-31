@@ -128,8 +128,10 @@ class SafetensorsFile:
 class ShardedWeights:
     """Tensor-name -> shard reader for a model directory with an index.json."""
 
-    def __init__(self, model_dir: str, index_name: str = "model.safetensors.index.json"):
+    def __init__(self, model_dir: str, index_name: str = "model.safetensors.index.json",
+                 shard_dir: Optional[str] = None):
         self.model_dir = model_dir
+        self.shard_dir = shard_dir or model_dir
         index_path = os.path.join(model_dir, index_name)
         with open(index_path, "r", encoding="utf-8") as f:
             idx = json.load(f)
@@ -170,7 +172,7 @@ class ShardedWeights:
     def _reader(self, shard: str) -> SafetensorsFile:
         r = self._readers.get(shard)
         if r is None:
-            r = SafetensorsFile(os.path.join(self.model_dir, shard))
+            r = SafetensorsFile(os.path.join(self.shard_dir, shard))
             self._readers[shard] = r
         return r
 
