@@ -11,8 +11,8 @@
 | 阶段 | 内容 | 状态 |
 |---|---|---|
 | M0 | 环境探针、磁盘测速、Triton/fla 可用性、路线 B 核对 | ✅ 完成（路线 B 源码核对待做）→ [docs/M0_REPORT.md](docs/M0_REPORT.md) |
-| M1 | 缩小模型 + 真 fla KDA 对拍 + 整模型 shim/真 fla 双跑一致性 | 🔵 进行中 |
-| M2 | 权重键名/布局核对，按 (层, 专家) 读取器 | ⚪ 待开始 |
+| M1 | 缩小模型 + 真 fla KDA 对拍 + 整模型前向/缓存/长上下文一致性 | ✅ 完成 → [tests/test_tiny_model.py](tests/test_tiny_model.py) |
+| M2 | 权重键名/布局核对，按 (层, 专家) 读取器 | 🔵 进行中（`src/llada3_rocm/weights.py` + `tests/test_weights_reader.py` 已过；分片 1–3 下载中） |
 | M3 | 全量 BF16 **router-first** 流式 AR + 云机参考 logits 对拍 | ⚪ 待开始 |
 | M4 | W4 g32 流式量化 + 反量化 GEMM | ⚪ 待开始 |
 | M5 | 专家 arena + LRU + 盘后端 分层缓存 | ⚪ 待开始 |
