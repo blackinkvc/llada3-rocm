@@ -12,10 +12,10 @@
 |---|---|---|
 | M0 | 环境探针、磁盘测速、Triton/fla 可用性、路线 B 核对 | ✅ 完成（路线 B 源码核对待做）→ [docs/M0_REPORT.md](docs/M0_REPORT.md) |
 | M1 | 缩小模型 + 真 fla KDA 对拍 + 整模型前向/缓存/长上下文一致性 | ✅ 完成 → [tests/test_tiny_model.py](tests/test_tiny_model.py) |
-| M2 | 权重键名/布局核对，按 (层, 专家) 读取器 | ✅ 完成（`weights.py` + `inspect_shard.py`；shard 1 实测 2336 张量/层 0–2 完整；shard 2–3 下载中）→ [docs/KEYS.md](docs/KEYS.md) |
-| M3 | 全量 BF16 **router-first** 流式 AR + 云机参考 logits 对拍 | 🟡 进行中：`stream_model.py` 跑通真实权重层 0–5（KDA dense/MoE + 首个 Gated MLA），与全量 eager 参考 logits **逐位一致**；shard 4–24 下载中，之后 42 层 + 参考 logits → [docs/M3_NOTES.md](docs/M3_NOTES.md) |
-| M4 | W4 g32 流式量化 + 反量化 GEMM | ⚪ 待开始 |
-| M5 | 专家 arena + LRU + 盘后端 分层缓存 | ⚪ 待开始 |
+| M2 | 权重键名/布局核对，按 (层, 专家) 读取器 | ✅ 完成（`weights.py` + `inspect_shard.py` + `verify_shards.py`；24 分片 62,683 张量全部校验通过）→ [docs/KEYS.md](docs/KEYS.md) |
+| M3 | 全量 BF16 **router-first** 流式 AR + 云机参考 logits 对拍 | 🟡 42 层全量 BF16 流式 AR 跑通（`' _\nA.Paris\nB.London\n'`，~11.2s/forward，读 114.8GB/11 forward）；层 0–5 与 eager 参考 logits 逐位一致；**待**：路线 C 云机参考 logits → [docs/M3_NOTES.md](docs/M3_NOTES.md) |
+| M4 | W4 g32 流式量化 + 反量化 GEMM | 🟡 40 层 W4 g32 全部量化完成（`C:\LLaDA3-ROCm\q4`，64GB）；`stream_model(q4_dir=)` 已接；单测 `tests/test_quant.py` 过 → 待全量 W4 对比 |
+| M5 | 专家 arena + LRU + 盘后端 分层缓存 | ⚪ 待开始（已定位：非专家仅 5.8GB 可常驻 GPU；每轮只碰 ~4.3k 唯一专家 → 扩 arena 即可近零读盘） |
 | M6（可选） | Self-Spec（BD 起草 + TVCE 校正头） | ⚪ 待开始 |
 
 完整计划与验收标准见 **[docs/PLAN.md](docs/PLAN.md)**（v0.2，含 64GB 内存预算、易错点 checklist、风险表）。

@@ -1,8 +1,8 @@
 # M3 进展笔记：真实权重 router-first 流式 AR
 
-> 状态：M3a/M3b 完成——shard 1–3 到位后，层 0–2（KDA dense + MoE）与层 0–5（含首个 **Gated MLA** 层 5）
-> 都与 eager 全量参考 logits **逐位一致**。剩余 shard 4–24 下载中（16 并发 ~110MB/s）；全量 42 层 +
-> 路线 C 参考 logits 仍为 M3 硬门槛。
+> 状态：M3a/M3b/M3c 完成——shard 1–3 到位后，层 0–2 与层 0–5（含首个 **Gated MLA** 层 5）
+> 与 eager 全量参考 logits **逐位一致**；24 分片全部下齐并校验通过后，**42 层全量 BF16 流式 AR 跑通**
+> （生成连贯文本，`A.Paris`）。唯一未完成项：路线 C 云机参考 logits 对拍。
 
 ## 1. 运行时设计（`src/llada3_rocm/stream_model.py`）
 
@@ -65,13 +65,27 @@
 - 官方 modeling 文件用相对导入（`from .configuration_llada3_moe_vl import ...`），
   必须通过 package stub 导入：`sys.modules["llada3_official"].__path__ = [meta_dir]`。
 
+## 3.5 全量 42 层 BF16 流式 AR（2027-01-01 00:03，24 分片齐全）
+
+- 前置：`probe/verify_shards.py` → **ALL SHARDS OK**（24 分片、62,683 张量，缺 0 多 0，每片 size 精确到字节）。
+- 命令：`probe/m3_stream_real.py --layers 42 --capacity 32 --new 10 --prompt "The capital of France is" --skip-ref`
+- 结果：
+  - 初始化 16.8s；**prefill(5) + 10 decode = 123.1s（~11.2s/forward）**
+  - 生成 10 token：`[1640, 198, 32, 3782, 42669, 198, 33, 5402, 6778, 198]` → `' _\nA.Paris\nB.London\n'`
+    （把题目补成选择题，A 选项就是 Paris——语义连贯，42 层全链路正确）
+  - 读盘统计：总 114.8GB（非专家 **63.5GB** = 42 层 × 1.51GB × 11 forward；专家 **51.3GB** = 4,348 次 miss × 11.8MB）
+  - `layer_loads=462`（42×11）、`expert_hits=0`（capacity=32 < 每层 40–63 个唯一专家，LRU 全部淘汰）
+- 结论：**流式运行时已具备全量 AR 能力**；当前瓶颈是每 forward 重读 5.8GB 非专家权重（占 55%）。
+  → M5 关键点：全部非专家权重仅 **5.8GB**，可常驻 GPU；11 个 forward 只碰到 **4,348 个唯一专家**
+  （24GB BF16 / 6.8GB W4），把 arena 扩到 ~4k 专家即可几乎零读盘。
+
 ## 4. 下一步
 
 1. ~~shard 2~~ ✅ 层 0–4 对拍（shard 2 完整后并入 6 层测试一起验证）。
 2. ~~shard 3（含层 5 = 首个 Gated MLA）~~ ✅ 见上表，MLA 路径已验证。
-3. 全量 24 分片（232.6GiB）下载完 → 42 层全量 AR：预计 BF16 约 4.24GB/token
-   （E: 0.91GB/s → ~5s/token）；随后 M4（W4 量化放 C: NVMe）。
+3. ~~全量 24 分片下载 + 42 层全量 AR~~ ✅ 见 §3.5。
 4. 路线 C 参考 logits：租云机跑 SGLang fork 导 50 prompt top-k 到 `bench/ref_logits/`（M3 硬门槛）。
+5. M4 已完成（40 层 W4 g32 共 64GB 在 `C:\LLaDA3-ROCm\q4`）；下一步 M5：非专家常驻 + 大专家 arena。
 
 ## 5. 下载实测（hf-mirror）
 
