@@ -13,7 +13,7 @@
 | M0 | 环境探针、磁盘测速、Triton/fla 可用性、路线 B 核对 | ✅ 完成（路线 B 源码核对待做）→ [docs/M0_REPORT.md](docs/M0_REPORT.md) |
 | M1 | 缩小模型 + 真 fla KDA 对拍 + 整模型前向/缓存/长上下文一致性 | ✅ 完成 → [tests/test_tiny_model.py](tests/test_tiny_model.py) |
 | M2 | 权重键名/布局核对，按 (层, 专家) 读取器 | ✅ 完成（`weights.py` + `inspect_shard.py`；shard 1 实测 2336 张量/层 0–2 完整；shard 2–3 下载中）→ [docs/KEYS.md](docs/KEYS.md) |
-| M3 | 全量 BF16 **router-first** 流式 AR + 云机参考 logits 对拍 | ⚪ 待开始 |
+| M3 | 全量 BF16 **router-first** 流式 AR + 云机参考 logits 对拍 | 🟡 进行中：`stream_model.py` 跑通真实权重层 0–2（shard 1），与全量 eager 参考 logits **逐位一致**；等全量分片 + 参考 logits → [docs/M3_NOTES.md](docs/M3_NOTES.md) |
 | M4 | W4 g32 流式量化 + 反量化 GEMM | ⚪ 待开始 |
 | M5 | 专家 arena + LRU + 盘后端 分层缓存 | ⚪ 待开始 |
 | M6（可选） | Self-Spec（BD 起草 + TVCE 校正头） | ⚪ 待开始 |
@@ -81,6 +81,8 @@ python E:\LLaDA3-ROCm\repo\probe\disk_speed.py --path C:\Users\pamphile\AppData\
 
 - [docs/PLAN.md](docs/PLAN.md) — 项目计划 v0.2（目标、事实、技术方案、里程碑、风险、checklist）
 - [docs/M0_REPORT.md](docs/M0_REPORT.md) — M0 环境探针报告
+- [docs/KEYS.md](docs/KEYS.md) — 权重键名 / 形状核对
+- [docs/M3_NOTES.md](docs/M3_NOTES.md) — M3 流式运行时设计 + 层 0–2 对拍结果
 - 模型：<https://huggingface.co/inclusionAI/LLaDA3.0-Air-Preview>（MIT）
 - 官方推理参考：SGLang fork `asahi/llada3_moe`（Linux + 4×FA3 GPU + TP4）
 

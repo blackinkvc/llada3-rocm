@@ -1,0 +1,397 @@
+"""M3 runtime: router-first, layer-streaming AR forward on the real LLaDA3.0-Air weights.
+
+Design
+------
+* The model tree is the **official** HuggingFace implementation
+  (``weights/meta/modeling_llada3_moe_vl.py``) instantiated on the ``meta``
+  device: zero memory, exact same module names / math / forward code.
+* Every weight stays on disk (``ShardedWeights``: safetensors header -> seek ->
+  read only the requested byte range).  Nothing is materialised until needed:
+
+  - when decoder layer *i* is about to run, its non-expert tensors
+    (attention / norms / router ``gate`` / shared expert) are read from the
+    shard into the module, and dropped back to ``meta`` right after the layer
+    returns (``release_after_layer``);
+  - MoE layers are **router-first**: ``gate`` runs on the hidden states first,
+    then only the experts selected by the router (top-8) are read from disk
+    (LRU cache, ``expert_cache`` entries).  The other ~504 experts of the
+    layer are never touched.
+
+* ``TrackedCache`` is a ``DynamicCache`` whose ``get_seq_length`` reports the
+  number of tokens actually seen.  The official forward asks
+  ``get_seq_length(layer_idx=5)`` (the first MLA layer), which is fine for the
+  full 42-layer model but breaks when ``layers`` is truncated to the shards
+  downloaded so far (shard 1 -> layers 0..2, no MLA layer at all).
+"""
+from __future__ import annotations
+
+import copy
+import importlib
+import sys
+import time
+import types
+from collections import OrderedDict
+from typing import Dict, List, Optional
+
+import torch
+import torch.nn as nn
+
+try:  # package import
+    from .weights import ShardedWeights
+except ImportError:  # direct sys.path use (probe scripts)
+    import os
+
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+    from llada3_rocm.weights import ShardedWeights  # type: ignore
+
+
+DEFAULT_META_DIR = r"E:/LLaDA3-ROCm/weights/meta"
+DEFAULT_SHARD_DIR = r"E:/LLaDA3-ROCm/weights/hf_bf16"
+
+
+# --------------------------------------------------------------------------
+# official modeling import (relative imports -> needs a package stub)
+# --------------------------------------------------------------------------
+def import_official(meta_dir: str = DEFAULT_META_DIR):
+    pkg_name = "llada3_official"
+    if pkg_name in sys.modules:
+        return sys.modules[f"{pkg_name}.modeling_llada3_moe_vl"]
+    if meta_dir not in sys.path:
+        sys.path.insert(0, meta_dir)
+    pkg = types.ModuleType(pkg_name)
+    pkg.__path__ = [meta_dir]
+    sys.modules[pkg_name] = pkg
+    return importlib.import_module(f"{pkg_name}.modeling_llada3_moe_vl")
+
+
+def load_text_config(meta_dir: str = DEFAULT_META_DIR, attn_implementation: str = "eager"):
+    M = import_official(meta_dir)
+    cfg = M.LLaDA3MoeVLConfig.from_pretrained(meta_dir)
+    tc = copy.deepcopy(cfg.text_config)
+    # eager -> model.forward builds the 4D additive causal mask via
+    # _prepare_4d_causal_attention_mask; the MLA path always calls
+    # eager_attention_forward anyway, so sdpa would give us no speed-up but a
+    # mask that is None on prefill.
+    tc._attn_implementation = attn_implementation
+    return tc
+
+
+# --------------------------------------------------------------------------
+# cache with explicit token counter
+# --------------------------------------------------------------------------
+from transformers.cache_utils import DynamicCache  # noqa: E402
+
+
+class TrackedCache(DynamicCache):
+    """DynamicCache whose seq length is the number of tokens fed so far."""
+
+    def __init__(self):
+        super().__init__()
+        self.seen = 0
+
+    def get_seq_length(self, layer_idx: int = 0) -> int:  # noqa: ARG002
+        return self.seen
+
+
+# --------------------------------------------------------------------------
+# meta <-> device helpers
+# --------------------------------------------------------------------------
+def to_meta(module: nn.Module) -> None:
+    """Replace every parameter of ``module`` (recursively) by an empty meta tensor."""
+    for sub in module.modules():
+        for name, p in list(sub._parameters.items()):
+            if p is not None and p.device.type != "meta":
+                sub._parameters[name] = nn.Parameter(
+                    torch.empty(p.shape, dtype=p.dtype, device="meta"), requires_grad=False
+                )
+
+
+class StreamStats:
+    def __init__(self):
+        self.t0 = time.time()
+        self.bytes_read = 0
+        self.reads = 0
+        self.expert_bytes = 0
+        self.expert_reads = 0
+        self.layer_loads = 0
+        self.layer_releases = 0
+        self.expert_hits = 0
+        self.expert_misses = 0
+        self.per_layer_experts: Dict[int, set] = {}
+
+    def snapshot(self) -> dict:
+        return {
+            "elapsed_s": round(time.time() - self.t0, 3),
+            "gb_read": round(self.bytes_read / 1e9, 3),
+            "reads": self.reads,
+            "expert_gb": round(self.expert_bytes / 1e9, 3),
+            "expert_reads": self.expert_reads,
+            "layer_loads": self.layer_loads,
+            "layer_releases": self.layer_releases,
+            "expert_hits": self.expert_hits,
+            "expert_misses": self.expert_misses,
+            "unique_experts_per_layer": {k: len(v) for k, v in sorted(self.per_layer_experts.items())},
+        }
+
+
+# --------------------------------------------------------------------------
+# router-first MoE forward (bound onto each official SparseMoeBlock instance)
+# --------------------------------------------------------------------------
+def _stream_moe_forward(self, hidden_states):
+    identity = hidden_states
+    bsz, seq_len, h = hidden_states.shape
+    topk_idx, topk_weight, router_logits = self.gate(hidden_states)  # router-first
+    pool = self._m3_pool
+    li = self._m3_layer_idx
+    uniq = torch.unique(topk_idx.reshape(-1)).tolist()
+    for e in uniq:
+        pool.ensure(li, e)
+    flat = hidden_states.reshape(-1, h)
+    y = self.moe_infer(flat, topk_idx, topk_weight).view(bsz, seq_len, h)
+    pool.trim()  # evict only after the experts were consumed
+    if self.config.num_shared_experts is not None:
+        y = y + self.shared_experts(identity)
+    return y, (router_logits.view(bsz, seq_len, -1), topk_idx.view(bsz, seq_len, -1))
+
+
+class ExpertLRU:
+    """Materialised router experts, LRU-evicted back to meta."""
+
+    def __init__(self, rt: "StreamingLLaDA3", capacity: int):
+        self.rt = rt
+        self.capacity = max(1, int(capacity))
+        self.lru: "OrderedDict[tuple, None]" = OrderedDict()
+
+    def _prefix(self, layer_idx: int, e: int) -> str:
+        return f"model.layers.{layer_idx}.mlp.experts.{e}."
+
+    def is_loaded(self, layer_idx: int, e: int) -> bool:
+        return (layer_idx, e) in self.lru
+
+    def ensure(self, layer_idx: int, e: int) -> None:
+        key = (layer_idx, e)
+        if key in self.lru:
+            self.lru.move_to_end(key)
+            self.rt.stats.expert_hits += 1
+            return
+        mod = self.rt.layers[layer_idx].mlp.experts[e]
+        self.rt._load_into(mod, self._prefix(layer_idx, e), kind="expert")
+        self.rt.stats.expert_misses += 1
+        self.rt.stats.per_layer_experts.setdefault(layer_idx, set()).add(e)
+        self.lru[key] = None
+
+    def trim(self) -> None:
+        """Evict least-recently-used experts down to ``capacity``.
+
+        Must not run while a forward is still using the experts (a prefill of
+        N tokens can touch up to 8N distinct experts); the MoE forward calls
+        this right before ``moe_infer`` consumes them.
+        """
+        while len(self.lru) > self.capacity:
+            (l, ex), _ = self.lru.popitem(last=False)
+            to_meta(self.rt.layers[l].mlp.experts[ex])
+
+    def drop_layer(self, layer_idx: int) -> None:
+        for key in [k for k in self.lru if k[0] == layer_idx]:
+            self.lru.pop(key)
+            to_meta(self.rt.layers[layer_idx].mlp.experts[key[1]])
+
+    def loaded(self) -> List[tuple]:
+        return list(self.lru.keys())
+
+
+class StreamingLLaDA3:
+    """Layer-streaming text-only AR runtime for LLaDA3.0-Air-Preview."""
+
+    def __init__(
+        self,
+        meta_dir: str = DEFAULT_META_DIR,
+        shard_dir: Optional[str] = None,
+        layer_limit: Optional[int] = None,
+        device: str = "cuda",
+        expert_cache: int = 64,
+        release_after_layer: bool = True,
+        patch_moe: bool = True,
+        install_hooks: bool = True,
+        shard_names: Optional[List[str]] = None,
+    ):
+        self.meta_dir = meta_dir
+        self.shard_dir = shard_dir or DEFAULT_SHARD_DIR
+        self.device = torch.device(device)
+        self.stats = StreamStats()
+        self.sw = ShardedWeights(meta_dir, shard_dir=self.shard_dir)
+        self._missing_shards = set()
+        if shard_names is not None:
+            # explicit shard subset (for partial-weight tests)
+            self._allowed = set(shard_names)
+        else:
+            self._allowed = None
+
+        tc = load_text_config(meta_dir)
+        self.config = tc
+        M = import_official(meta_dir)
+        with torch.device("meta"):
+            model = M.LLaDA3MoeModel(tc)
+        if layer_limit is not None:
+            model.layers = nn.ModuleList(list(model.layers)[:layer_limit])
+        model.eval()  # KDA only runs 'fused_recurrent' in eval mode
+        self.model = model
+        self.layers = model.layers
+        self.num_layers = len(model.layers)
+        self.hidden_size = tc.hidden_size
+        self.vocab_size = tc.vocab_size
+
+        # resident (tiny) pieces
+        self._load_into(model.word_embeddings, "model.word_embeddings.")
+        self._load_into(model.norm, "model.norm.")
+        self.lm_head = nn.Linear(self.hidden_size, self.vocab_size, bias=False, device="meta")
+        self._load_into(self.lm_head, "lm_head.")
+
+        # router experts
+        self.pool = ExpertLRU(self, expert_cache)
+        # NOTE: both streaming and eager models use the same LRU object type; the
+        # eager reference simply pre-fills it (capacity = #experts) so no eviction.
+        self.patch_moe = patch_moe
+        self.release_after_layer = release_after_layer
+        if install_hooks:
+            self._install_layer_hooks()
+        if patch_moe:
+            self._patch_moe_blocks()
+
+    # ---- io -----------------------------------------------------------
+    def _shard_path(self, shard: str) -> str:
+        import os
+
+        return os.path.join(self.shard_dir, shard)
+
+    def _read(self, key: str, kind: str = "layer") -> torch.Tensor:
+        import os
+
+        shard = self.sw.shard_of(key)
+        if self._allowed is not None and shard not in self._allowed:
+            raise RuntimeError(f"{key} lives in {shard}, not in allowed shards {sorted(self._allowed)}")
+        if not os.path.exists(self._shard_path(shard)):
+            raise FileNotFoundError(
+                f"shard {shard} not downloaded yet ({self._shard_path(shard)}); key={key}"
+            )
+        t = self.sw.tensor(key)  # CPU, native dtype (BF16 / F32)
+        nb = t.numel() * t.element_size()
+        self.stats.reads += 1
+        self.stats.bytes_read += nb
+        if kind == "expert":
+            self.stats.expert_reads += 1
+            self.stats.expert_bytes += nb
+        return t.to(self.device)
+
+    def _load_into(self, module: nn.Module, ckpt_prefix: str, kind: str = "layer") -> None:
+        names = [n for n, _ in module.named_parameters()]
+        sd = {n: self._read(ckpt_prefix + n, kind=kind) for n in names}
+        res = module.load_state_dict(sd, strict=False, assign=True)
+        if res.missing_keys or res.unexpected_keys:
+            raise RuntimeError(
+                f"load mismatch for {ckpt_prefix}: missing={res.missing_keys[:4]} unexpected={res.unexpected_keys[:4]}"
+            )
+
+    # ---- per-layer streaming -------------------------------------------
+    def _load_layer(self, i: int) -> None:
+        layer = self.layers[i]
+        p = f"model.layers.{i}."
+        self._load_into(layer.attention, p + "attention.")
+        self._load_into(layer.input_layernorm, p + "input_layernorm.")
+        self._load_into(layer.post_attention_layernorm, p + "post_attention_layernorm.")
+        mlp = layer.mlp
+        if hasattr(mlp, "gate"):
+            self._load_into(mlp.gate, p + "mlp.gate.")
+            self._load_into(mlp.shared_experts, p + "mlp.shared_experts.")
+        else:
+            self._load_into(mlp, p + "mlp.")
+        self.stats.layer_loads += 1
+
+    def _release_layer(self, i: int) -> None:
+        if not self.release_after_layer:
+            return
+        layer = self.layers[i]
+        to_meta(layer.attention)
+        to_meta(layer.input_layernorm)
+        to_meta(layer.post_attention_layernorm)
+        mlp = layer.mlp
+        if hasattr(mlp, "gate"):
+            to_meta(mlp.gate)
+            to_meta(mlp.shared_experts)
+        else:
+            to_meta(mlp)
+        self.pool.drop_layer(i)
+        self.stats.layer_releases += 1
+
+    def _install_layer_hooks(self) -> None:
+        for i, layer in enumerate(self.layers):
+            layer.register_forward_pre_hook(lambda m, inp, i=i: self._load_layer(i))
+            layer.register_forward_hook(lambda m, inp, out, i=i: self._release_layer(i))
+
+    def _patch_moe_blocks(self) -> None:
+        for i, layer in enumerate(self.layers):
+            mlp = layer.mlp
+            if hasattr(mlp, "gate"):
+                mlp._m3_pool = self.pool
+                mlp._m3_layer_idx = i
+                mlp.forward = types.MethodType(_stream_moe_forward, mlp)
+
+    # ---- eager helpers (reference model / tests) ------------------------
+    def materialize_layer(self, i: int) -> None:
+        """Load all of layer i including every routed expert (no streaming)."""
+        self._load_layer(i)
+        mlp = self.layers[i].mlp
+        if hasattr(mlp, "gate"):
+            for e in self.sw.experts_of_layer(i):
+                if not self.pool.is_loaded(i, e):
+                    self.pool.ensure(i, e)
+
+    def materialize_all(self) -> None:
+        for i in range(self.num_layers):
+            self.materialize_layer(i)
+
+    # ---- inference ------------------------------------------------------
+    @torch.inference_mode()
+    def forward_step(self, input_ids: torch.Tensor, cache: Optional[TrackedCache] = None):
+        """Run one forward (prefill or single decode step).  Returns (last_hidden, cache)."""
+        if cache is None:
+            cache = TrackedCache()
+        input_ids = input_ids.to(self.device)
+        out = self.model(
+            input_ids=input_ids,
+            past_key_values=cache,
+            use_cache=True,
+            return_dict=True,
+        )
+        cache.seen += input_ids.shape[1]
+        return out.last_hidden_state, cache
+
+    @torch.inference_mode()
+    def logits(self, hidden: torch.Tensor) -> torch.Tensor:
+        return self.lm_head(hidden)
+
+    def reset_stats(self) -> None:
+        self.stats = StreamStats()
+
+
+# --------------------------------------------------------------------------
+# greedy AR helper
+# --------------------------------------------------------------------------
+@torch.inference_mode()
+def greedy_generate(rt: StreamingLLaDA3, prompt_ids: List[int], new_tokens: int = 4,
+                    verbose: bool = False):
+    cache = TrackedCache()
+    ids = torch.tensor([prompt_ids], dtype=torch.long)
+    hidden, cache = rt.forward_step(ids, cache)
+    step_logits = [rt.logits(hidden).float().cpu()]  # [1, T, V]
+    out_ids = list(prompt_ids)
+    for _ in range(new_tokens):
+        last = step_logits[-1][0, -1]
+        nxt = int(torch.argmax(last))
+        out_ids.append(nxt)
+        hidden, cache = rt.forward_step(torch.tensor([[nxt]], dtype=torch.long), cache)
+        step_logits.append(rt.logits(hidden).float().cpu())
+        if verbose:
+            top = torch.topk(step_logits[-1][0, -1], 5)
+            print(f"  tok {nxt} top5 ids={top.indices.tolist()} p={[round(v, 3) for v in top.values.tolist()]}")
+    return out_ids, step_logits, cache
