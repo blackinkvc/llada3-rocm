@@ -1,0 +1,36 @@
+# ---- 权重 / 数据（一律不进 git）----
+weights/
+cache/
+*.safetensors
+*.gguf
+*.bin
+*.pt
+*.pth
+*.npz
+
+# ---- 本地环境 / 缓存 ----
+.venv/
+venv/
+.pylib/
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+*.egg-info/
+build/
+dist/
+
+# ---- 运行产物 ----
+logs/
+bench/ref_logits/
+bench/samples/
+*.log
+*.tmp
+
+# ---- 编辑器 / 系统 ----
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+._*

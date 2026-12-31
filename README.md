@@ -1,0 +1,81 @@
+# llada3-rocm
+
+在 **AMD Strix Halo**（Radeon 8060S / gfx1151，64GB 统一内存，Windows 11）上本地运行
+**LLaDA3.0-Air-Preview**（124B-A5.5B MoE，KDA + Gated MLA 混合注意力）的轻量运行时与工具链。
+
+> 目标：把 124B 的权重压到 W4（~75GB），**热专家驻留统一内存、冷专家驻留 SSD**，每个 token 只读被路由到的 8 个专家 + 1 个共享专家（router-first），在本机 AR 跑通并达到可用的 tok/s。
+> 全程不依赖 NVIDIA / CUDA / FA3 / Marlin / AITER。
+
+## 状态
+
+| 阶段 | 内容 | 状态 |
+|---|---|---|
+| M0 | 环境探针、磁盘测速、Triton/fla 可用性、路线 B 核对 | ✅ 完成（路线 B 源码核对待做）→ [docs/M0_REPORT.md](docs/M0_REPORT.md) |
+| M1 | 缩小模型 + 纯 torch KDA 参考 + fla shim，逐元素对拍 | ⚪ 待开始 |
+| M2 | 权重键名/布局核对，按 (层, 专家) 读取器 | ⚪ 待开始 |
+| M3 | 全量 BF16 **router-first** 流式 AR + 云机参考 logits 对拍 | ⚪ 待开始 |
+| M4 | W4 g32 流式量化 + 反量化 GEMM | ⚪ 待开始 |
+| M5 | 专家 arena + LRU + 盘后端 分层缓存 | ⚪ 待开始 |
+| M6（可选） | Self-Spec（BD 起草 + TVCE 校正头） | ⚪ 待开始 |
+
+完整计划与验收标准见 **[docs/PLAN.md](docs/PLAN.md)**（v0.2，含 64GB 内存预算、易错点 checklist、风险表）。
+
+## M0 结论（2026-12-31，详见 [docs/M0_REPORT.md](docs/M0_REPORT.md)）
+
+- **ROCm 环境**：复用 `C:\Users\pamphile\AI\ComfyUI\venv`（py3.13.14，torch 2.13.0+rocm10.0.0，hip 7.15，Radeon 8060S / gfx1151，GPU 池 43.87GB）
+- **算力非瓶颈**：BF16 4096³ 26.1 TFLOPS；M=1 专家 GEMM 39.7µs → 9 专家×40 层 ≈ 15ms/token
+- **Triton 不可用**（Windows ROCm 无 Triton 轮子）；但 `fla/ops/kda/naive.py` 是纯 torch 的 KDA 参考 → **路线 A 走纯 torch**（kda_ref + torch 反量化）
+- **磁盘**：C: NVMe 读 4.96GB/s、3.25MB 随机读 0.81ms；E: T7 读 0.91GB/s、随机读 3.83ms → **W4 权重放 C:\LLaDA3-ROCm\q4**，E: 放 BF16 归档与冷层
+- **下载**：直连 HF 被本机代理 502，需 `HF_ENDPOINT=https://hf-mirror.com`（元数据 17/17 已下到 `weights/meta`）
+
+## 关键数字（核对自 config / 权重索引）
+
+- 模型：42 层 = 35 KDA + 7 Gated MLA；前 2 层 dense，其余 40 层 MoE（512 路由专家 top-8 + 1 共享专家，专家 5.90M 参数）
+- 快照：24 分片共 232.6GiB（BF16）；路由专家为**每专家独立张量**（`model.layers.N.mlp.experts.{0..511}.{gate,up,down}_proj.weight`）
+- W4 g32 后 ≈ 75GB（路由专家 68GB + 非专家 7GB）
+- 每 token 满 miss 读盘：BF16 4.24GB / W4 1.19GB（含共享专家）
+- 64GB 预算：GPU 侧 ≤40GB（非专家 7GB + 专家 arena 31GB ≈ 9,300 槽 + KV/工作区）、主机缓存 ≤16GB、余量 8GB
+
+## 目录
+
+```
+E:\LLaDA3-ROCm\            # 项目根（数据不进 git）
+├─ repo\                   # 本仓库（git 工作树）
+│  ├─ docs\PLAN.md         # 项目计划 v0.2
+│  ├─ docs\M0_REPORT.md    # M0 探针报告
+│  ├─ probe\               # m0_probe.py / disk_speed.py
+│  ├─ src\llada3_rocm\     # 自研运行时
+│  └─ tests\
+├─ weights\{hf_bf16,meta,q4,tiny}\
+├─ cache\paged_experts\
+├─ bench\{ref_logits,samples}\
+└─ logs\
+```
+
+## 快速开始（M0 探针）
+
+```powershell
+# 1) 环境探针（复用 ComfyUI 的 ROCm venv，不装任何东西）
+& "C:\Users\pamphile\AI\ComfyUI\venv\Scripts\python.exe" E:\LLaDA3-ROCm\repo\probe\m0_probe.py
+
+# 2) 磁盘测速（系统 python 即可）
+python E:\LLaDA3-ROCm\repo\probe\disk_speed.py --path E:\LLaDA3-ROCm\logs --size-mb 1024
+python E:\LLaDA3-ROCm\repo\probe\disk_speed.py --path C:\Users\pamphile\AppData\Local\Temp --size-mb 1024
+```
+
+## 硬件 / 环境
+
+- AMD Ryzen AI Max+ 395 / Radeon 8060S（gfx1151，RDNA3.5），64GB LPDDR5X 统一内存
+- Windows 11；ROCm PyTorch：`C:\Users\pamphile\AI\ComfyUI\venv`（py3.13.14，torch 2.13.0+rocm10.0.0，hip 7.15）
+- 项目盘：`E:`（Samsung T7 Shield 2TB USB SSD，exFAT）；热层优先放 `C:` NVMe
+
+## 文档
+
+- [docs/PLAN.md](docs/PLAN.md) — 项目计划 v0.2（目标、事实、技术方案、里程碑、风险、checklist）
+- [docs/M0_REPORT.md](docs/M0_REPORT.md) — M0 环境探针报告
+- 模型：<https://huggingface.co/inclusionAI/LLaDA3.0-Air-Preview>（MIT）
+- 官方推理参考：SGLang fork `asahi/llada3_moe`（Linux + 4×FA3 GPU + TP4）
+
+## 许可
+
+本仓库代码为个人实验项目；模型权重与建模代码遵循上游 **MIT License**。

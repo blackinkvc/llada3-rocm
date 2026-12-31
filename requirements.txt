@@ -1,0 +1,14 @@
+# 复用本机已有的 ROCm PyTorch 环境（不在此安装 torch）：
+#   C:\Users\pamphile\AI\ComfyUI\venv   (torch 2.13.0+rocm10.0.0, python 3.13)
+# 其余为纯 Python 依赖，可 pip install --target <dir> 安装而不污染该 venv。
+#
+# 模型代码（HF 仓库自带）需要：transformers, safetensors, tokenizers, einops, huggingface_hub
+transformers>=5.20
+safetensors>=0.8
+tokenizers>=0.23
+einops>=0.8
+numpy>=2.0
+huggingface_hub>=1.0
+
+# 可选（仅当环境具备 Triton 时）：
+# fla-core>=0.5
