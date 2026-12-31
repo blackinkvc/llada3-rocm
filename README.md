@@ -36,21 +36,29 @@
 - 每 token 满 miss 读盘：BF16 4.24GB / W4 1.19GB（含共享专家）
 - 64GB 预算：GPU 侧 ≤40GB（非专家 7GB + 专家 arena 31GB ≈ 9,300 槽 + KV/工作区）、主机缓存 ≤16GB、余量 8GB
 
-## 目录
+## 目录 / 工作树约定
 
 ```
 E:\LLaDA3-ROCm\            # 项目根（数据不进 git）
-├─ repo\                   # 本仓库（git 工作树）
-│  ├─ docs\PLAN.md         # 项目计划 v0.2
-│  ├─ docs\M0_REPORT.md    # M0 探针报告
-│  ├─ probe\               # m0_probe.py / disk_speed.py
-│  ├─ src\llada3_rocm\     # 自研运行时
-│  └─ tests\
-├─ weights\{hf_bf16,meta,q4,tiny}\
+├─ repo\                   # main 工作树（稳定分支，只接受 merge）
+├─ worktrees\dev\          # dev 工作树（日常开发，分支 dev；M2 起都在这里写）
+├─ weights\{hf_bf16,q4,tiny,meta}\
 ├─ cache\paged_experts\
 ├─ bench\{ref_logits,samples}\
 └─ logs\
+
+仓库内部：
+  docs\PLAN.md   docs\M0_REPORT.md   docs\KEYS.md
+  probe\         m0_probe.py / disk_speed.py / fetch_meta.py
+  src\llada3_rocm\   __init__.py / fla_shim.py / (M2) weights.py ...
+  tools\gh_push.py   GitHub REST API 推送器（本机 git-over-https 被墙时的通道）
+  tests\         test_fla_shim.py / _tiny_probe.py
 ```
+
+**工作流**：
+1. 日常改动都在 `worktrees\dev`（分支 `dev`）里做、`git commit`；
+2. 推送用 `python tools/gh_push.py --branch dev --remote-branch dev`（本机 `git push` 走 github.com 会失败：schannel 断开 / CONNECT 502；脚本走 api.github.com，并用 Git Data API 重放提交、本地重建同 SHA 的 commit，保持本地与远端一致）；
+3. `dev` 稳定后 `git checkout main && git merge --ff-only dev`，再在 `repo\` 运行 `python tools/gh_push.py` 推 `main`。
 
 ## 快速开始（M0 探针）
 
