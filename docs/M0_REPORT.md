@@ -9,8 +9,8 @@
 |---|---|
 | ROCm PyTorch 可用？ | ✅ 复用 `C:\Users\pamphile\AI\ComfyUI\venv`：py3.13.14，torch 2.13.0+rocm10.0.0，hip 7.15.26333，8060S（gfx1151），20 CU，GPU 池 43.87GB（可用 43.72GB） |
 | 算力够不够？ | ✅ BF16 4096³ GEMM **26.1 TFLOPS**、拷贝带宽 151GB/s；M=1 专家 GEMM（K=2560,N=768）39.7µs/次 → 9 专家×40 层 ≈ **15.2ms/token**。**算力不是瓶颈**（eager torch 下 compute 上限 ≫30 tok/s） |
-| Triton / fla 能用吗？ | ❌ **Triton 不可用**：两套 ROCm venv 都没有；PyPI `triton` 无 Windows 发行版；`triton-windows` 是 CUDA 向的。`fla-core 0.6.2` 可安装（纯 py），但 `import fla.ops.kda` 在 `fla.ops.__init__` 就 `ModuleNotFoundError: triton` |
-| 那 KDA 怎么办？ | ⭐ **利好**：`fla/ops/kda/naive.py` 是纯 torch（只依赖 torch+einops），自带 `naive_recurrent_kda` / `naive_chunk_kda`（MIT），可 vendor 作 `kda_ref` 基准并作为 M1 的 shim 实现。**路线 A 走纯 torch 路径**；Triton 快路径放弃（除非上 WSL2/Linux） |
+| Triton / fla 能用吗？ | ✅ **已解决（M0 追加探针）**：`triton-windows 3.7.1.post27`（PyPI 上社区轮子）装进 ComfyUI venv 后，在 gfx1151 上 **add kernel 与真实 `fla` KDA Triton 内核全部编译通过、结果正确**。详见 §9 |
+| 那 KDA 怎么办？ | ❌→✅ **真实 `fla`（Triton）可用**：`chunk_kda` / `fused_recurrent_kda` 与 `naive_recurrent_kda` 对拍 maxerr ≤ 1e-3（bf16），官方 `modeling_llada3_moe_vl.py` 不需 shim 即可导入并跑通 KDA 层。**主路径改用真 fla**；纯 torch `fla_shim`（`src/llada3_rocm/fla_shim.py`）保留作无 Triton 兜底 |
 | 盘放哪？ | ✅ **W4 权重放 C: NVMe**（剩 113GB → 放 75GB 后余 ~38GB）：顺序读 4.96GB/s、3.25MB 随机读 0.81ms（4.0GB/s）。E: USB SSD：顺序读 0.91GB/s、3.25MB 随机读 3.83ms（0.85GB/s）→ 只放 BF16 归档与冷层 |
 | 网络 | ❌ 直连 `huggingface.co` 经本机代理 502；✅ `HF_ENDPOINT=https://hf-mirror.com` 可用（17/17 元数据文件成功）；modelscope 200。全量 233GiB 需走镜像并夜间下 |
 
@@ -97,3 +97,39 @@
 - Triton 不可用已确认 → 路线 A 纯 torch（kda_ref + torch 反量化）；风险表“无 Triton”降为已发生，缓解 = 纯 torch 兜底 / 可选 WSL2
 - 计算不是瓶颈（15ms/token 级），瓶颈只在 I/O 与 Python/调度 —— 目标 tok/s 改为由盘速推导
 - 下载需走 `HF_ENDPOINT=https://hf-mirror.com`
+
+## 9. 追加探针（同日）：triton-windows + 真实 fla KDA 在 gfx1151 跑通
+
+早先“Triton 不可用”的结论是**只查了 PyPI 的 `triton` 包名**就下的，漏了社区轮子 `triton-windows`。补测结果推翻了它：
+
+### 9.1 安装（ComfyUI venv，torch 2.13.0+rocm10.0.0）
+
+```bat
+REM 1) triton-windows 轮子（PyPI 直连慢，用清华镜像）
+pip install triton-windows==3.7.1.post27          REM 或 -i https://pypi.tuna.tsinghua.edu.cn/simple
+REM 2) fla-core（包名 fla-core，import 名 fla）
+pip install --no-deps fla-core==0.6.2
+```
+
+- `triton-windows 3.7.1.post27` 的 wheel 里**自带 `triton/backends/amd/`**，不是只给 CUDA 的；与 ROCm torch 共存无冲突。
+- 之前装在 `E:/LLaDA3-ROCm/.pylib` 的那份副本可以删（不再需要）。
+
+### 9.2 结果
+
+| 测试 | 结果 |
+|---|---|
+| `triton.jit` add kernel（1024 元素，BLOCK=256） | maxerr **0.0**，gfx1151 编译+运行通过 |
+| `fla.ops.kda.fused_recurrent_kda` bf16，H=4/K=32，T=64 | **0.22s**（含编译），maxerr **0.0000** vs `naive_recurrent_kda`（fp32 CPU） |
+| `chunk_kda` bf16，H=4/K=32，T=128 | **0.17s**，maxerr **0.0010** |
+| `fused_recurrent_kda` bf16，**H=32/K=128（真实维度）**，T=64 | **0.02s**，maxerr **0.0000** |
+| `chunk_kda` 真实维度 T=128，冷编译 | 首跑 **549.6s**（一次性编译，已入 `~/.triton/cache`，约 119MB），maxerr **0.0005** |
+| 同上，热缓存（二次进程） | **2 ms**（T=128）；`recurrent T=1` **<1ms** |
+
+- 结论：**真实的 fla Triton KDA 内核在 gfx1151 上数值正确、热态极快**（单层 2ms 级）；代价只是首次编译很慢（真实维度 chunk 内核 549s，建议提前跑一次热缓存；`~/.triton/cache` 记得保留/备份）。
+- 官方 `modeling_llada3_moe_vl.py` 在**不装 `fla_shim`**的情况下可正常 import（21.4s，含 transformers 导入）；`LLaDA3MoeKimiDeltaAttention` 用真 config、bf16、8060S 跑通：T=16 首跑 46.1s（编译）→ 热 **2ms**；T=1 首跑 1.56s → 热 **2ms**。
+
+### 9.3 对路线的影响
+
+- 路线 A 主路径改为 **真 fla（Triton on gfx1151）+ W4**；`fla_shim`（`src/llada3_rocm/fla_shim.py`，纯 torch）从“主实现”降级为：CPU 测试 / 无 Triton 环境的兜底、以及 KDA 数值对拍的第三份参考。
+- 之前担心的“KDA Triton kernel 在 RDNA3.5 上不可用”风险**关闭**；剩余风险只剩首次编译慢（可用预编译/缓存规避）与长上下文 chunk 内核在 ROCm 上的边界正确性（M1/M3 用 512+ token 实测）。
+- 待办更新：M1 直接以官方 modeling + 真 fla 做缩小模型前向；`fla_shim` 不再阻塞 M1。

@@ -11,7 +11,7 @@
 | 阶段 | 内容 | 状态 |
 |---|---|---|
 | M0 | 环境探针、磁盘测速、Triton/fla 可用性、路线 B 核对 | ✅ 完成（路线 B 源码核对待做）→ [docs/M0_REPORT.md](docs/M0_REPORT.md) |
-| M1 | 缩小模型 + 纯 torch KDA 参考 + fla shim，逐元素对拍 | ⚪ 待开始 |
+| M1 | 缩小模型 + 真 fla KDA 对拍 + 整模型 shim/真 fla 双跑一致性 | 🔵 进行中 |
 | M2 | 权重键名/布局核对，按 (层, 专家) 读取器 | ⚪ 待开始 |
 | M3 | 全量 BF16 **router-first** 流式 AR + 云机参考 logits 对拍 | ⚪ 待开始 |
 | M4 | W4 g32 流式量化 + 反量化 GEMM | ⚪ 待开始 |
@@ -24,7 +24,7 @@
 
 - **ROCm 环境**：复用 `C:\Users\pamphile\AI\ComfyUI\venv`（py3.13.14，torch 2.13.0+rocm10.0.0，hip 7.15，Radeon 8060S / gfx1151，GPU 池 43.87GB）
 - **算力非瓶颈**：BF16 4096³ 26.1 TFLOPS；M=1 专家 GEMM 39.7µs → 9 专家×40 层 ≈ 15ms/token
-- **Triton 不可用**（Windows ROCm 无 Triton 轮子）；但 `fla/ops/kda/naive.py` 是纯 torch 的 KDA 参考 → **路线 A 走纯 torch**（kda_ref + torch 反量化）
+- **Triton ✅ 已解决（M0 追加探针）**：`triton-windows 3.7.1.post27`（自带 AMD 后端）+ `fla-core 0.6.2` 装进 ComfyUI venv 后，**真实 `fla` KDA Triton 内核在 gfx1151 上编译通过且数值正确**（recurrent 真实维度 maxerr 0.0，热态 T=1 <1ms、T=128 2ms；chunk 真实维度首次编译 549s 但热缓存 2ms）。官方 modeling 不装 shim 即可跑 KDA 层 → **路线 A 主路径 = 真 fla + W4**；`src/llada3_rocm/fla_shim.py`（纯 torch）降级为无 Triton 兜底/对拍参考
 - **磁盘**：C: NVMe 读 4.96GB/s、3.25MB 随机读 0.81ms；E: T7 读 0.91GB/s、随机读 3.83ms → **W4 权重放 C:\LLaDA3-ROCm\q4**，E: 放 BF16 归档与冷层
 - **下载**：直连 HF 被本机代理 502，需 `HF_ENDPOINT=https://hf-mirror.com`（元数据 17/17 已下到 `weights/meta`）
 
