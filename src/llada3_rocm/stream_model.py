@@ -50,8 +50,8 @@ except ImportError:  # direct sys.path use (probe scripts)
     from llada3_rocm import quant as _quant  # type: ignore
 
 
-DEFAULT_META_DIR = r"E:/LLaDA3-ROCm/weights/meta"
-DEFAULT_SHARD_DIR = r"E:/LLaDA3-ROCm/weights/hf_bf16"
+DEFAULT_META_DIR = r"C:/LLaDA3-ROCm/weights/meta"
+DEFAULT_SHARD_DIR = r"C:/LLaDA3-ROCm/weights/nonexpert"
 
 
 # --------------------------------------------------------------------------
@@ -610,7 +610,12 @@ class StreamingLLaDA3:
         self.shard_dir = shard_dir or DEFAULT_SHARD_DIR
         self.device = torch.device(device)
         self.stats = StreamStats()
-        self.sw = ShardedWeights(meta_dir, shard_dir=self.shard_dir)
+        # Prefer the index that lives next to the shards (the compact "nonexpert"
+        # pack has its own weight_map); fall back to the model dir for plain
+        # shard directories without an index.
+        _idx_dir = self.shard_dir if os.path.exists(
+            os.path.join(self.shard_dir, "model.safetensors.index.json")) else meta_dir
+        self.sw = ShardedWeights(_idx_dir, shard_dir=self.shard_dir)
         self.q4_dir = q4_dir
         self.q4_layout = _quant.load_layout(q4_dir) if q4_dir is not None else None
         self._q4_fhs: Dict[int, object] = {}

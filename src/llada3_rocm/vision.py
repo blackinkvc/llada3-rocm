@@ -66,8 +66,8 @@ MAX_PIXELS = 4194304
 IMAGE_MEAN = (0.48145466, 0.4578275, 0.40821073)
 IMAGE_STD = (0.26862954, 0.26130258, 0.27577711)
 
-DEFAULT_META_DIR = r"E:/LLaDA3-ROCm/weights/meta"
-DEFAULT_SHARD_DIR = r"E:/LLaDA3-ROCm/weights/hf_bf16"
+DEFAULT_META_DIR = r"C:/LLaDA3-ROCm/weights/meta"
+DEFAULT_SHARD_DIR = r"C:/LLaDA3-ROCm/weights/nonexpert"
 
 
 # --------------------------------------------------------------------------
@@ -405,7 +405,9 @@ class VisionTower(nn.Module):
     @torch.no_grad()
     def load_weights(self, shard_dir: str) -> float:
         t0 = time.time()
-        sw = ShardedWeights(self.meta_dir, shard_dir=shard_dir)
+        _idx_dir = shard_dir if os.path.exists(
+            os.path.join(shard_dir, "model.safetensors.index.json")) else self.meta_dir
+        sw = ShardedWeights(_idx_dir, shard_dir=shard_dir)
 
         def get(key: str) -> torch.Tensor:
             t = sw.tensor(key)
