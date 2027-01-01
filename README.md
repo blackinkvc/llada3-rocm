@@ -89,6 +89,8 @@ python E:\LLaDA3-ROCm\repo\probe\disk_speed.py --path C:\Users\pamphile\AppData\
 - 模型：<https://huggingface.co/inclusionAI/LLaDA3.0-Air-Preview>（MIT）
 - 官方推理参考：SGLang fork `asahi/llada3_moe`（Linux + 4×FA3 GPU + TP4）
 
+| M16（运维） | 运行资产迁 C 盘 | ✅ 非专家权重包 8.17GB（`weights\nonexpert`，1243 tensor）；默认 `META/SHARD` 路径→`C:/LLaDA3-ROCm/weights/`；`ShardedWeights` shard 目录 index 优先；项目/`repo`/`worktrees` 迁 C 并 `git worktree repair`；`pytest` 73 passed、`m15_equiv` 一致。C 盘清理：Ollama 非 huihui-35B 155GB→`E:\ollama-archive`、Steam 卸载、`.herdsman`→D、`output`/`Trae-CN`→D、旧 `LLaDA`/`h3-image`→E，ComfyUI+zimage+huihui-35B 留 C → `docs/PLAN.md` M16 |
+
 ## 许可
 
 本仓库代码为个人实验项目；模型权重与建模代码遵循上游 **MIT License**。

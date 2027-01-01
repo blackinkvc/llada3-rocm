@@ -290,6 +290,22 @@ E:\LLaDA3-ROCm\                 # 项目根（不进 git）
   最终 504+128 **7.71 tok/s**（last50 8.08）、200 token **6.43 tok/s**；M15b hit/miss 重叠等价但实测略慢，保留 opt-in。
   已否决：GEMV 内核重写、splits 调参、arena 256 槽（OOM）、GEMV 合并。→ `docs/M15_REPORT.md`
 
+### M16（运维）运行资产迁到 C 盘 · 脱离移动硬盘
+- **状态（2027-01-02）✅**：运行时不再依赖 E 盘——
+  - `q4` 67.95GB 在 `C:\LLaDA3-ROCm\q4`；`tools/extract_nonexpert.py` 从 E 的 24 个 BF16 shard
+    抽出非路由专家部分 **8.17GB / 1243 tensor**（跳过 61,440 个 routed expert）→
+    `C:\LLaDA3-ROCm\weights\nonexpert\{model.safetensors,model.safetensors.index.json}`；
+    `meta` 18MB → `C:\LLaDA3-ROCm\weights\meta`（index 恢复为全量版）。
+  - `ShardedWeights` 改为 **shard 目录自带 index 优先**（否则回退 meta），`stream_model.py` / `vision.py`
+    的 `DEFAULT_META_DIR`、`DEFAULT_SHARD_DIR` 指向 C。项目（repo/worktrees/.pylib/cache/logs）拷至
+    `C:\LLaDA3-ROCm`，`git worktree repair`。
+  - 验证：`probe/m15_equiv.py` token 序列与 E 路径完全一致（ARGMAX 2211）；`pytest -q tests` **73 passed**。
+  - C 盘清理（全部移动不删除，Steam 除外）：Ollama 非 huihui-35B 的 22 manifests + 69 blobs **155.45GB**
+    → `E:\ollama-archive`（C 只留 `huihui-qwen3.5-35b-a3b-abliterated` 两标签 21.17GB，`tools/archive_ollama_except.py`）；
+    Steam 卸载并删残 84GB；`.herdsman`→`D:\herdsman`；`ComfyUI\output`→`D:\comfyui-output`；
+    `Trae-CN`→`D:\Trae-CN`；旧 `LLaDA`→`E:\old-llada`；`AI\h3-image`→`E:\h3-image`；
+    ComfyUI/zimage 保留 C。代码 HEAD `aa43369`（origin/dev）。
+
 ---
 
 ## 6. 风险登记表（v0.2）
