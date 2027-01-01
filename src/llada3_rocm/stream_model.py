@@ -34,6 +34,7 @@ import types
 from collections import OrderedDict
 from typing import Dict, List, Optional
 
+import numpy as np
 import torch
 import torch.nn as nn
 
@@ -123,6 +124,15 @@ class StreamStats:
         self.per_layer_experts: Dict[int, set] = {}
 
     def snapshot(self) -> dict:
+        mem = {}
+        if torch.cuda.is_available() and torch.cuda.is_initialized():
+            mem = {
+                "gpu_alloc_gb": round(torch.cuda.memory_allocated() / 1e9, 2),
+                "gpu_peak_gb": round(torch.cuda.max_memory_allocated() / 1e9, 2),
+            }
+        hits = self.expert_hits
+        misses = self.expert_misses
+        total = hits + misses
         return {
             "elapsed_s": round(time.time() - self.t0, 3),
             "gb_read": round(self.bytes_read / 1e9, 3),
@@ -131,9 +141,11 @@ class StreamStats:
             "expert_reads": self.expert_reads,
             "layer_loads": self.layer_loads,
             "layer_releases": self.layer_releases,
-            "expert_hits": self.expert_hits,
-            "expert_misses": self.expert_misses,
+            "expert_hits": hits,
+            "expert_misses": misses,
+            "hit_rate": round(hits / total, 4) if total else None,
             "unique_experts_per_layer": {k: len(v) for k, v in sorted(self.per_layer_experts.items())},
+            **mem,
         }
 
 
@@ -141,16 +153,49 @@ class StreamStats:
 # router-first MoE forward (bound onto each official SparseMoeBlock instance)
 # --------------------------------------------------------------------------
 def _stream_moe_forward(self, hidden_states):
+    """Router-first streaming MoE.
+
+    Same math / accumulation order as the official ``forward + moe_infer`` (kept
+    for ``patch_moe=False``), but:
+    * one device->host copy of ``topk_idx`` per layer (instead of unique +
+      numpy syncs), used both to pick the experts to materialise and to group
+      tokens per expert;
+    * the per-expert dispatch is done on the host numpy arrays with tiny
+      gather / index puts, so the GPU queue never stalls mid-layer.
+    """
     identity = hidden_states
     bsz, seq_len, h = hidden_states.shape
     topk_idx, topk_weight, router_logits = self.gate(hidden_states)  # router-first
     pool = self._m3_pool
     li = self._m3_layer_idx
-    uniq = torch.unique(topk_idx.reshape(-1)).tolist()
-    for e in uniq:
-        pool.ensure(li, e)
+    n_tok, k = topk_idx.shape
+    idx_cpu = topk_idx.cpu().numpy()
     flat = hidden_states.reshape(-1, h)
-    y = self.moe_infer(flat, topk_idx, topk_weight).view(bsz, seq_len, h)
+    if n_tok == 1:
+        # decode fast path: every selected expert sees the same single token, so
+        # no per-expert gather index tensors (== no tiny H2D copies per expert).
+        order = idx_cpu[0].tolist()  # k distinct expert ids, in k order
+        seen = set()
+        for e in order:
+            if e not in seen:
+                pool.ensure(li, e)
+                seen.add(e)
+        outs = torch.stack([self.experts[e](flat) for e in order], dim=0)  # [k, 1, h]
+        y = (outs.type(topk_weight.dtype) * topk_weight.reshape(k, 1, 1)).sum(dim=0).type(flat.dtype)
+        y = y.view(bsz, seq_len, h)
+    else:
+        uniq = np.unique(idx_cpu)
+        for e in uniq.tolist():
+            pool.ensure(li, e)
+        y = torch.empty((n_tok, k, h), dtype=flat.dtype, device=flat.device)
+        dev = flat.device
+        for e in uniq.tolist():
+            rows, ks = np.nonzero(idx_cpu == e)
+            xe = flat[torch.as_tensor(rows, device=dev)]
+            ye = self.experts[e](xe)
+            y[torch.as_tensor(rows, device=dev), torch.as_tensor(ks, device=dev)] = ye
+        y = (y.type(topk_weight.dtype).mul_(topk_weight.unsqueeze(-1)).sum(dim=1)
+             .type(flat.dtype).view(bsz, seq_len, h))
     pool.trim()  # evict only after the experts were consumed
     if self.config.num_shared_experts is not None:
         y = y + self.shared_experts(identity)
@@ -158,12 +203,23 @@ def _stream_moe_forward(self, hidden_states):
 
 
 class ExpertLRU:
-    """Materialised router experts, LRU-evicted back to meta."""
+    """Materialised router experts, LRU-evicted back to meta.
 
-    def __init__(self, rt: "StreamingLLaDA3", capacity: int):
+    Two eviction policies:
+    * global (``per_layer_capacity is None``): one LRU over all (layer, expert)
+      slots, capacity ``capacity``;
+    * per-layer quota (``per_layer_capacity = q``): each MoE layer keeps its own
+      LRU of at most ``q`` experts, so a layer's hot set is not evicted by the
+      other 39 layers sweeping through the arena every forward.
+    """
+
+    def __init__(self, rt: "StreamingLLaDA3", capacity: int,
+                 per_layer_capacity: Optional[int] = None):
         self.rt = rt
         self.capacity = max(1, int(capacity))
+        self.per_layer_capacity = int(per_layer_capacity) if per_layer_capacity else None
         self.lru: "OrderedDict[tuple, None]" = OrderedDict()
+        self.by_layer: Dict[int, "OrderedDict[int, None]"] = {}
 
     def _prefix(self, layer_idx: int, e: int) -> str:
         return f"model.layers.{layer_idx}.mlp.experts.{e}."
@@ -175,6 +231,8 @@ class ExpertLRU:
         key = (layer_idx, e)
         if key in self.lru:
             self.lru.move_to_end(key)
+            if self.per_layer_capacity:
+                self.by_layer[layer_idx].move_to_end(e)
             self.rt.stats.expert_hits += 1
             return
         if self.rt.q4_dir is not None:
@@ -185,14 +243,24 @@ class ExpertLRU:
         self.rt.stats.expert_misses += 1
         self.rt.stats.per_layer_experts.setdefault(layer_idx, set()).add(e)
         self.lru[key] = None
+        if self.per_layer_capacity:
+            self.by_layer.setdefault(layer_idx, OrderedDict())[e] = None
 
     def trim(self) -> None:
-        """Evict least-recently-used experts down to ``capacity``.
+        """Evict least-recently-used experts down to the capacity/quota.
 
         Must not run while a forward is still using the experts (a prefill of
         N tokens can touch up to 8N distinct experts); the MoE forward calls
-        this right before ``moe_infer`` consumes them.
+        this right after ``moe_infer`` consumed them.
         """
+        if self.per_layer_capacity:
+            cap = self.per_layer_capacity
+            for l, d in self.by_layer.items():
+                while len(d) > cap:
+                    ex, _ = d.popitem(last=False)
+                    self.lru.pop((l, ex), None)
+                    to_meta(self.rt.layers[l].mlp.experts[ex])
+            return
         while len(self.lru) > self.capacity:
             (l, ex), _ = self.lru.popitem(last=False)
             to_meta(self.rt.layers[l].mlp.experts[ex])
@@ -201,6 +269,7 @@ class ExpertLRU:
         for key in [k for k in self.lru if k[0] == layer_idx]:
             self.lru.pop(key)
             to_meta(self.rt.layers[layer_idx].mlp.experts[key[1]])
+        self.by_layer.pop(layer_idx, None)
 
     def loaded(self) -> List[tuple]:
         return list(self.lru.keys())
@@ -216,9 +285,11 @@ class StreamingLLaDA3:
         layer_limit: Optional[int] = None,
         device: str = "cuda",
         expert_cache: int = 64,
+        per_layer_cache: Optional[int] = None,
         release_after_layer: bool = True,
+        resident_layers: bool = False,
         patch_moe: bool = True,
-        install_hooks: bool = True,
+        install_hooks: Optional[bool] = None,
         shard_names: Optional[List[str]] = None,
         q4_dir: Optional[str] = None,
     ):
@@ -258,11 +329,19 @@ class StreamingLLaDA3:
         self._load_into(self.lm_head, "lm_head.")
 
         # router experts
-        self.pool = ExpertLRU(self, expert_cache)
+        self.pool = ExpertLRU(self, expert_cache, per_layer_capacity=per_layer_cache)
         # NOTE: both streaming and eager models use the same LRU object type; the
         # eager reference simply pre-fills it (capacity = #experts) so no eviction.
         self.patch_moe = patch_moe
-        self.release_after_layer = release_after_layer
+        self.resident_layers = resident_layers
+        self.release_after_layer = release_after_layer and not resident_layers
+        if resident_layers:
+            # M5: all non-expert tensors stay on the device for the whole session
+            # (42 layers x ~134MB + dense layers = 5.63GB) -> no per-forward reload.
+            self.materialize_nonexperts()
+            install_hooks = False
+        if install_hooks is None:
+            install_hooks = True
         if install_hooks:
             self._install_layer_hooks()
         if patch_moe:
@@ -303,7 +382,12 @@ class StreamingLLaDA3:
             )
 
     def _load_expert_q4(self, layer_idx: int, e: int) -> None:
-        """Materialise routed expert (layer_idx, e) from the W4 g32 layer file."""
+        """Materialise routed expert (layer_idx, e) from the W4 g32 layer file.
+
+        Fast path: one 3.32MB read + **one** H2D copy of the raw record, then
+        the unpack runs on the GPU directly from byte slices of that buffer
+        (~1.5ms total; unpacking on the CPU was 5.7ms + 6 small H2D copies).
+        """
         assert self.q4_dir is not None and self.q4_layout is not None
         path = _quant.q4_layer_path(self.q4_dir, layer_idx)
         fh = self._q4_fhs.get(path)
@@ -319,10 +403,15 @@ class StreamingLLaDA3:
         rec = fh.read(eb)
         if len(rec) != eb:
             raise IOError(f"{path}: short read for expert {e}")
-        dq = _quant.dequant_expert_from_record(
-            rec, self.q4_layout, dtype=torch.bfloat16, device=self.device
-        )
-        sd = {f"{name}.weight": t for name, t in dq.items()}
+        raw = torch.frombuffer(rec, dtype=torch.uint8).to(self.device)
+        layout = self.q4_layout
+        g = layout["group"]
+        sd = {}
+        for m in layout["matrices"]:
+            rows, cols = m["rows"], m["cols"]
+            packed = raw[m["packed_off"]:m["packed_off"] + m["packed_bytes"]].view(rows, cols // 2)
+            scales = raw[m["scales_off"]:m["scales_off"] + m["scales_bytes"]].view(torch.float16).reshape(rows, cols // g)
+            sd[f"{m['name']}.weight"] = _quant.unpack_matrix(packed, scales, g, dtype=torch.bfloat16)
         mod = self.layers[layer_idx].mlp.experts[e]
         res = mod.load_state_dict(sd, strict=False, assign=True)
         if res.missing_keys or res.unexpected_keys:
@@ -380,6 +469,11 @@ class StreamingLLaDA3:
                 mlp.forward = types.MethodType(_stream_moe_forward, mlp)
 
     # ---- eager helpers (reference model / tests) ------------------------
+    def materialize_nonexperts(self) -> None:
+        """Load attention/norm/router/shared-expert weights of every layer (no routed experts)."""
+        for i in range(self.num_layers):
+            self._load_layer(i)
+
     def materialize_layer(self, i: int) -> None:
         """Load all of layer i including every routed expert (no streaming)."""
         self._load_layer(i)
