@@ -259,7 +259,26 @@ def _stream_moe_forward(self, hidden_states):
         lim = self.expert_swiglu_limit
         uniq = list(dict.fromkeys(order))
         out_by_e = {}
-        if rt.q4_dir is not None and rt.decode_batched_load:
+        arena = getattr(rt, "arena", None)
+        if arena is not None:
+            # M5e: packed W4 arena.  Look up slots for all k experts; start the
+            # misses' parallel pinned reads, then run the hits from their slots
+            # (GPU unpack into scratch + MLP) while the reads are in flight.
+            miss_e = []
+            hit_slots = {}
+            for e in uniq:
+                s = arena.lookup(li, e)
+                if s >= 0:
+                    hit_slots[e] = s
+                else:
+                    miss_e.append(e)
+            futs = rt._decode_submit_misses(li, miss_e) if miss_e else None
+            for e, s in hit_slots.items():
+                arena.touch(li, e)
+                out_by_e[e] = rt._packed_expert_mlp(li, s, flat, lim)
+            if miss_e:
+                out_by_e.update(rt._decode_finish_misses_packed(li, miss_e, futs, flat, lim))
+        elif rt.q4_dir is not None and rt.decode_batched_load:
             # M5c: split this layer's k experts into hits (compute right away
             # from the arena) and misses; the misses' 3.3MB records are read in
             # parallel into pinned memory *while* the hit experts run on the
@@ -423,6 +442,100 @@ class ExpertLRU:
         return list(self.lru.keys())
 
 
+class PackedExpertArena:
+    """Per-layer LRU arena of **packed W4** expert records kept on the GPU (M5e).
+
+    A packed record is 3.32MB (vs 11.8MB as unpacked bf16), so the same GPU
+    budget holds ~3.5x more experts per layer (208 slots/layer = 27.6GB).
+    A hit is unpacked on demand into a small shared scratch (3 bf16 matrices)
+    right before the MLP runs; the unpack is the same Triton kernel / same
+    bytes as the per-expert loader, so results stay bit-identical.
+
+    Drop-in for :class:`ExpertLRU` on the read path: ``is_loaded`` /
+    ``lookup`` / ``touch`` / ``alloc`` / ``commit_prefill`` / ``trim``
+    (no-op: eviction happens at ``alloc``/``commit_prefill`` time).
+    """
+
+    def __init__(self, rt: "StreamingLLaDA3", per_layer_capacity: int, expert_bytes: int,
+                 device: torch.device):
+        self.rt = rt
+        self.capacity = max(1, int(per_layer_capacity))
+        self.per_layer_capacity = self.capacity
+        self.eb = int(expert_bytes)
+        self.device = device
+        self.moe_layers = [i for i, l in enumerate(rt.layers) if hasattr(l.mlp, "experts")]
+        self.idx = {l: i for i, l in enumerate(self.moe_layers)}
+        self.slots = torch.empty((len(self.moe_layers), self.capacity, self.eb),
+                                 dtype=torch.uint8, device=device)
+        self.by_layer: Dict[int, "OrderedDict[int, int]"] = {l: OrderedDict() for l in self.moe_layers}
+        self._free: Dict[int, List[int]] = {l: list(range(self.capacity - 1, -1, -1))
+                                            for l in self.moe_layers}
+
+    # ---- queries --------------------------------------------------------
+    def slot_view(self, layer_idx: int) -> torch.Tensor:
+        return self.slots[self.idx[layer_idx]]
+
+    def lookup(self, layer_idx: int, e: int) -> int:
+        return self.by_layer[layer_idx].get(e, -1)
+
+    def is_loaded(self, layer_idx: int, e: int) -> bool:
+        return e in self.by_layer[layer_idx]
+
+    def loaded(self) -> List[tuple]:
+        return [(l, e) for l, d in self.by_layer.items() for e in d]
+
+    # ---- mutations ------------------------------------------------------
+    def touch(self, layer_idx: int, e: int) -> None:
+        """Recency update + hit stat for an already-present expert."""
+        self.by_layer[layer_idx].move_to_end(e)
+        self.rt.stats.expert_hits += 1
+
+    def alloc(self, layer_idx: int, e: int, protect=None) -> int:
+        """Give ``e`` a slot (counts a miss): free slot, else evict LRU ``not in protect``."""
+        d = self.by_layer[layer_idx]
+        if self._free[layer_idx]:
+            slot = self._free[layer_idx].pop()
+        else:
+            victim = None
+            for k in d:
+                if protect is None or k not in protect:
+                    victim = k
+                    break
+            if victim is None:
+                raise RuntimeError(f"packed arena full of protected experts (layer {layer_idx})")
+            slot = d.pop(victim)
+        d[e] = slot
+        self.rt.stats.expert_misses += 1
+        self.rt.stats.per_layer_experts.setdefault(layer_idx, set()).add(e)
+        return slot
+
+    def commit_prefill(self, layer_idx: int, desired_order: List[int]) -> None:
+        """After an expert-major prefill layer, keep exactly ``desired_order``."""
+        d = self.by_layer[layer_idx]
+        want = set(desired_order)
+        for e in list(d.keys()):
+            if e not in want:
+                self._free[layer_idx].append(d.pop(e))
+        missing = [e for e in desired_order if e not in d]
+        if missing:
+            raise RuntimeError(f"packed arena commit: no slot for {missing[:4]}")
+        self.by_layer[layer_idx] = OrderedDict((e, d[e]) for e in desired_order)
+
+    def trim(self, layer_idx: Optional[int] = None) -> None:
+        """No-op: the packed arena evicts at alloc/commit time (kept for API parity)."""
+        return
+
+    def drop_layer(self, layer_idx: int) -> None:
+        d = self.by_layer.get(layer_idx)
+        if d is None:
+            return
+        self._free[layer_idx].extend(d.values())
+        self.by_layer[layer_idx] = OrderedDict()
+
+    def ensure(self, layer_idx: int, e: int) -> None:
+        raise RuntimeError("packed arena: experts are loaded through the packed paths")
+
+
 class StreamingLLaDA3:
     """Layer-streaming text-only AR runtime for LLaDA3.0-Air-Preview."""
 
@@ -440,6 +553,7 @@ class StreamingLLaDA3:
         install_hooks: Optional[bool] = None,
         shard_names: Optional[List[str]] = None,
         q4_dir: Optional[str] = None,
+        packed_arena: Optional[bool] = None,
     ):
         self.meta_dir = meta_dir
         self.shard_dir = shard_dir or DEFAULT_SHARD_DIR
@@ -485,8 +599,18 @@ class StreamingLLaDA3:
         self.lm_head = nn.Linear(self.hidden_size, self.vocab_size, bias=False, device="meta")
         self._load_into(self.lm_head, "lm_head.")
 
-        # router experts
-        self.pool = ExpertLRU(self, expert_cache, per_layer_capacity=per_layer_cache)
+        # router experts: packed W4 arena (M5e) or unpacked bf16 ExpertLRU
+        if packed_arena is None:
+            packed_arena = bool(resident_layers and q4_dir is not None and self.q4_layout is not None)
+        self.packed_arena = bool(packed_arena and q4_dir is not None and self.q4_layout is not None)
+        if self.packed_arena and per_layer_cache is None:
+            per_layer_cache = 208  # 208 x 3.32MB x 40 = 27.6GB packed slots
+        if self.packed_arena:
+            self.pool = PackedExpertArena(self, per_layer_cache or 208, self.q4_eb, self.device)
+            self.arena: Optional[PackedExpertArena] = self.pool
+        else:
+            self.pool = ExpertLRU(self, expert_cache, per_layer_capacity=per_layer_cache)
+            self.arena = None
         # NOTE: both streaming and eager models use the same LRU object type; the
         # eager reference simply pre-fills it (capacity = #experts) so no eviction.
         self.patch_moe = patch_moe
@@ -652,6 +776,62 @@ class StreamingLLaDA3:
         self.stats.expert_reads += n
         self.stats.expert_bytes += n * eb
 
+    # ---- packed W4 arena helpers (M5e) ----------------------------------
+    def _ensure_packed_scratch(self) -> List[torch.Tensor]:
+        """Shared 3-matrix bf16 scratch (gate/up/down) for unpack-then-MLP."""
+        if self._prefill_scratch is None:
+            self._prefill_scratch = [
+                torch.empty((rows, cols), dtype=torch.bfloat16, device=self.device)
+                for (_, _, _, _, _, rows, cols) in self._q4_mats
+            ]
+        return self._prefill_scratch
+
+    def _unpack_raw_to_scratch(self, raw: torch.Tensor) -> List[torch.Tensor]:
+        """Unpack one packed expert record (uint8[eb] on GPU) into the scratch."""
+        g = self.q4_group
+        out = self._ensure_packed_scratch()
+        for (name, poff, pbytes, soff, sbytes, rows, cols), out_t in zip(self._q4_mats, out):
+            packed = raw[poff:poff + pbytes].view(rows, cols // 2)
+            scales = raw[soff:soff + sbytes].view(torch.float16).reshape(rows, cols // g)
+            _quant.gpu_unpack_g32(packed, scales, g, out=out_t)
+        return out
+
+    def _packed_expert_mlp(self, layer_idx: int, slot: int, flat: torch.Tensor, lim) -> torch.Tensor:
+        """slot -> unpack into scratch -> inline MLP (same ops/order as official)."""
+        wg, wu, wd = self._unpack_raw_to_scratch(self.arena.slot_view(layer_idx)[slot])
+        gate = F.silu(F.linear(flat, wg))
+        up = F.linear(flat, wu)
+        if lim is not None:
+            gate = gate.clamp(max=lim)
+            up = up.clamp(min=-lim, max=lim)
+        return F.linear(gate * up, wd)
+
+    def _decode_finish_misses_packed(self, layer_idx: int, experts: List[int], futs,
+                                     flat: torch.Tensor, lim) -> Dict[int, torch.Tensor]:
+        """Per miss: wait reads, copy record into its slot, unpack+MLP right away.
+
+        Computing each miss immediately after its own ``alloc`` keeps the
+        eviction safe even when ``capacity < k`` (the next alloc may reuse
+        this slot, but the kernel reading it is already queued earlier on the
+        stream).
+        """
+        for f in futs:
+            f.result()
+        eb = self.q4_eb
+        n = len(experts)
+        pinned = self._dec_pinned
+        slots = self.arena.slot_view(layer_idx)
+        outs = {}
+        for j, e in enumerate(experts):
+            slot = self.arena.alloc(layer_idx, e)  # counts the miss / LRU bookkeeping
+            slots[slot].copy_(pinned[j * eb:(j + 1) * eb], non_blocking=True)
+            outs[e] = self._packed_expert_mlp(layer_idx, slot, flat, lim)
+        self.stats.reads += n
+        self.stats.bytes_read += n * eb
+        self.stats.expert_reads += n
+        self.stats.expert_bytes += n * eb
+        return outs
+
     # ---- expert-major prefill (M5b) -------------------------------------
     def _prefill_moe_layer(self, mlp, hidden_states, topk_idx, topk_weight):
         """Expert-major prefill MoE for one layer.
@@ -725,6 +905,7 @@ class StreamingLLaDA3:
                 up = up.clamp(min=-lim, max=lim)
             outs_sorted[a:b] = F.linear(gate * up, wd)
 
+        arena = self.arena
         hit_list = []
         miss_e = []
         for e in uniq.tolist():
@@ -733,9 +914,14 @@ class StreamingLLaDA3:
             else:
                 miss_e.append(e)
         for e in hit_list:
-            mod = experts_mod[e]
             pool.touch(li, e)
-            run(e, mod.gate_proj.weight, mod.up_proj.weight, mod.down_proj.weight)
+            if arena is not None:
+                wg, wu, wd = self._unpack_raw_to_scratch(
+                    arena.slot_view(li)[arena.lookup(li, e)])
+                run(e, wg, wu, wd)
+            else:
+                mod = experts_mod[e]
+                run(e, mod.gate_proj.weight, mod.up_proj.weight, mod.down_proj.weight)
 
         if miss_e:
             eb = self.q4_eb
@@ -768,7 +954,17 @@ class StreamingLLaDA3:
                     pending = submit(ci + 1)  # reads overlap the compute below
                 for j, e in enumerate(part):
                     raw = staging[j * eb:(j + 1) * eb]
-                    if e in desired:
+                    if arena is not None:
+                        if e in desired:
+                            slot = arena.alloc(li, e, protect=desired)  # counts the miss
+                            arena.slot_view(li)[slot].copy_(raw, non_blocking=True)
+                            wg, wu, wd = self._unpack_raw_to_scratch(arena.slot_view(li)[slot])
+                        else:
+                            self.stats.expert_misses += 1
+                            self.stats.per_layer_experts.setdefault(li, set()).add(e)
+                            wg, wu, wd = self._unpack_raw_to_scratch(raw)
+                        run(e, wg, wu, wd)
+                    elif e in desired:
                         sd = {}
                         for name, poff, pbytes, soff, sbytes, rows, cols in mats:
                             packed = raw[poff:poff + pbytes].view(rows, cols // 2)
@@ -789,8 +985,9 @@ class StreamingLLaDA3:
                     self.stats.bytes_read += eb
                     self.stats.expert_reads += 1
                     self.stats.expert_bytes += eb
-                    self.stats.expert_misses += 1
-                    self.stats.per_layer_experts.setdefault(li, set()).add(e)
+                    if arena is None:
+                        self.stats.expert_misses += 1
+                        self.stats.per_layer_experts.setdefault(li, set()).add(e)
 
         pool.commit_prefill(li, desired_order)
         new_x = outs_sorted.index_select(0, inv_gpu).view(n_tok, k, h)

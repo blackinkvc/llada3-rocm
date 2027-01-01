@@ -60,7 +60,8 @@ def _host_peak_gb():
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--per-layer", type=int, default=64)
+    ap.add_argument("--per-layer", type=int, default=208)
+    ap.add_argument("--arena", choices=["packed", "bf16"], default="packed")
     ap.add_argument("--new", type=int, default=128)
     ap.add_argument("--prompt-file", default=r"C:/LLaDA3-ROCm/prompt512.txt")
     ap.add_argument("--q4", default=r"C:/LLaDA3-ROCm/q4")
@@ -77,7 +78,8 @@ def main():
     rt = StreamingLLaDA3(layer_limit=42, q4_dir=args.q4,
                          per_layer_cache=args.per_layer,
                          expert_cache=args.per_layer * 40,
-                         resident_layers=True, release_after_layer=False)
+                         resident_layers=True, release_after_layer=False,
+                         packed_arena=(args.arena == "packed"))
     init_s = time.time() - t0
     print(f"[init] {init_s:.1f}s  gpu_alloc={torch.cuda.memory_allocated()/1e9:.2f}GB", flush=True)
 
@@ -130,7 +132,7 @@ def main():
     snap = s.snapshot()
     gen_text = tok.decode(out_ids[len(ids):])
     report = dict(
-        config=dict(per_layer=args.per_layer, prompt_tokens=len(ids),
+        config=dict(per_layer=args.per_layer, arena=args.arena, prompt_tokens=len(ids),
                     new_tokens=args.new, final_context=len(out_ids)),
         init_s=round(init_s, 1),
         prefill=prefill,

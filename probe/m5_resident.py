@@ -28,7 +28,8 @@ DEFAULT_Q4 = r"C:/LLaDA3-ROCm/q4"
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--layers", type=int, default=42)
-    ap.add_argument("--per-layer", type=int, default=56,
+    ap.add_argument("--arena", choices=["packed", "bf16"], default="packed")
+    ap.add_argument("--per-layer", type=int, default=208,
                     help="expert slots per MoE layer (arena = 40 * per_layer * 11.8MB)")
     ap.add_argument("--new", type=int, default=20)
     ap.add_argument("--prompt", default="The capital of France is")
@@ -54,7 +55,8 @@ def main():
                              per_layer_cache=None if args.eager else args.per_layer,
                              expert_cache=args.per_layer * 40,
                              resident_layers=True,
-                             release_after_layer=False)
+                             release_after_layer=False,
+                             packed_arena=(args.arena == "packed"))
     init_s = time.time() - t0
     alloc = torch.cuda.memory_allocated() / 1e9 if torch.cuda.is_available() else 0.0
     print(f"[init] {init_s:.2f}s layers={rt.num_layers} mode={'stream' if args.stream else 'resident'} "
