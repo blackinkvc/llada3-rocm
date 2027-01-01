@@ -125,3 +125,67 @@ that requires basic geographical knowledge. The correct answer is Paris.\n
   - `content`：8 个随机 (layer, expert) q4 反量化 vs 官方 BF16 相对 L2 误差 0.0971–0.0977（符合 W4 g32 预期）；
   - `build`/`check`：`C:/LLaDA3-ROCm/weights_manifest.json` = 40 个 q4 文件全量 SHA-256（67.9GB，65s）
     + 24 个 BF16 分片大小与头/中/尾 3×1MB 块哈希；`check --fast` 通过。E: 盘内容变化可被发现。
+
+## 8. M5e：packed W4 专家 arena（3.20 → 3.84 tok/s；同显存 3.55× 槽位）
+
+- **动机**：bf16 专家槽 11.8MB/个，同显存 30GB 只能放 ~2,500 槽（~64/层）；packed 记录
+  **3.32MB/个**（`layer_XX.q4` 每专家 3,317,760B：三矩阵 packed nibble + fp16 scales/32），
+  208 槽/层 × 40 层仅 **27.6GB**（+7.34GB 常驻 = 34.95GB alloc，峰值 35.48GB）。
+- **实现** `PackedExpertArena`（`stream_model.py`）：GPU uint8 槽位张量
+  `slots[40, 208, eb]` + 每层 `OrderedDict{expert: slot}` LRU + `_free` 空闲表；
+  - 命中：记录留在槽位内，`gpu_unpack_g32` 反量化到共享 3 矩阵 bf16 scratch
+    （`_prefill_scratch`，gate/up/down）→ 内联 MLP；不写回专家参数；
+  - miss：8 线程 pinned 并行读（decode `_dec_splits=2`，层内 8 miss 一次读）→ 直接拷进
+    新分配的槽位（`alloc` 先取空闲，再按 LRU 淘汰、保留本层本次 desired 集合）→ 反量化计算；
+  - prefill：`_prefill_moe_layer` 的 desired（最常用 top-capacity）走 `commit_prefill`；
+    从 staging 异步拷入槽位后解到 scratch（staging 下一 chunk 才覆写）。
+- **实测**：42 层 packed vs bf16 arena **逐位一致**（maxdiff 0.0，hit/miss 计数相同）；
+  504+128 验收：avg **260.5ms = 3.84 tok/s**（末 50 步 3.99），hit **92.1%**，**0.084 GB/token**，
+  GPU 峰值 35.48GB；200-token 短 prompt：257.8ms = **3.88 tok/s**，hit 85.25%，0.23GB/步。
+- 日志：`C:/LLaDA3-ROCm/m5e_accept_208.{log,json}`、`m5e_200.log`、`m5e_verify42.log`；
+  提交 `628d5cf`。
+
+## 9. M5f：torch 版 CUDA Graph（短 prompt 3.84 → 4.58 tok/s）
+
+- **剖析**（`probe/m5f_trace.py`、`probe/m5f_micro.py`、`probe/m5f_phase.py`，cuda-event 逐层统计）：
+  稳态 205–265ms/步 ≈ MoE 逐层 span 合计 ~144ms（40 层 × ~3.5ms，其中大量是 kernel 启动空隙，
+  单专家 unpack+MLP 微基准仅 228µs × 320 = 73ms）+ attention/norm/residual ~41–49ms
+  + 层外（embed/lm_head/输入）~13.5ms + 每层 topk 同步。
+- **实现**：每个 MoE 层首次 decode 时用 `torch.cuda.CUDAGraph` 捕获「8 专家整块计算」：
+  `index_select(slot_view, idx) → _g_stg` → 3× `gpu_unpack_g32` → F.linear(silu(gate)·up) →
+  down → `_g_y[k,1,2560]`；固定缓冲 `_g_idx[k]`、`_g_flat[1,2560]`、`_g_y`、`_g_stg`；
+  捕获前在 side stream 预热 2 次；每步仅 2 次小 H2D（`_g_idx`、`_g_flat`）+ `graph.replay()`。
+  graph 按 `lim` 共享（仅 None / 4 两套）。与 eager 逐位一致，token/logits maxdiff 0.0。
+- **实测**：200-token 短 prompt **218.5ms = 4.58 tok/s**（min 162.3ms）；单次 replay ~1.3ms
+  （40 次/步 ≈ 52ms，原语合计 ~32×0.65ms）。
+- 日志：`C:/LLaDA3-ROCm/m5f_trace.log`、`m5f_micro.log`、`m5f_200.log`。
+
+## 10. M5g：融合 W4 反量化 GEMV + 每层 graph（4.58 → 5.79 tok/s / 短 prompt 5.43）
+
+- **融合 GEMV**（`quant.py`：`_w4_gemv_kernel` Triton，grid `(ne, ROWS)`，block_k=256）：
+  直接从槽位 packed 记录读 nibble + scale（**不再解到 bf16 scratch，也不再 staging gather**），
+  权重转 bf16 后与 x 相乘、fp32 累加、输出 bf16。gate/up 共用 x（`shared_x=True`），
+  down 用 act[k,768]；`gpu_w4_gemv(...)` 封装。
+- **每层一张 graph**（`slot_view(layer_idx)` 不同）：捕获 3 个 GEMV + silu/clamp(lim)/mul/copy；
+  另有 `prebuild_expert_graphs()` 在 init/prefill 后一次性捕获 40 张图（**0.46–0.48s**），
+  把「首步懒捕获」的 4.7s 一次性尖峰（含 Triton JIT）移出 decode 计时。
+- **实测（42 层全量）**：
+  - 504+128 验收（`m5g_accept_208.{log,json}`）：TTFT **13.47s**，decode avg
+    **172.6ms = 5.79 tok/s**（median 162.4，min 130.1，max 376.0；末 50 步 176.9ms = 5.65），
+    hit **92.7%**（37,652/40,640），**0.078 GB/token**，GPU 峰值 **35.48GB**，主机峰值 5.07GB；
+    DoD 7 项全 PASS（含 target 0.35 GB/tok）。
+  - 短 prompt 200-token（`m5g_200b.log`）：**184.3ms = 5.43 tok/s**（min 131.9，max 324.6）。
+- **正确性**（`probe/m5g_verify.py`，全 42 层 5 prompt + 5 decode）：
+  - eager packed vs torch-graph（M5f）：**逐位一致**，maxdiff 0.0；
+  - eager vs fused-graph（M5g 默认）：6 个位置 token 完全相同 `[13,198,32,3782,42669,198]`；
+    logits maxdiff 0.984（max|logit| 19.62，bf16 间距 0.125 ≈ 8 ulp 累积），71% 元素非零；
+    相对分布的 **KL 均值 4.2e-4、最大 1.7e-3**（远小于 W4 vs BF16 的 0.023）。
+    差异来源：fp32 累加顺序不同导致每层 ~1 bf16 ulp 舍入差，经 42 层残差放大。
+  - 3 层切片：fused vs eager maxdiff 0.03125（1 ulp）。
+- **测试更新**（8 passed）：3 个缓存/量化策略测试显式 `use_fused_gemv=False; use_expert_graph=False`
+  做逐位断言；新增 `test_fused_gemv_path_matches_within_ulp` 校验默认路径（token 一致、3 层切片
+  diff ≤ 0.0625、确实捕获了 graph）。
+- **剩余开销 / 下一步**：172.6ms/步仍含：host 等在途 pinned miss 读（每条 future 同步）、
+  gate/topk 与小 kernel 的 Python 调度、attention/KDA（35 层 KDA + 7 层 MLA）~40–50ms、
+  lm_head/采样前处理 ~13ms。可继续：把 gate/topk 纳入 graph 或融合、miss 读预取与计算重叠、
+  以及计划中的 **M6 Self-Spec 投机解码**（目标 tpf ≥ 2.0）。

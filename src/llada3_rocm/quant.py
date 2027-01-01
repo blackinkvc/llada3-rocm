@@ -105,6 +105,71 @@ def gpu_unpack_g32(packed: torch.Tensor, scales: torch.Tensor, group: int = GROU
     return out
 
 
+_TRITON_GEMV = None
+
+
+def _get_triton_gemv():
+    global _TRITON_GEMV
+    if _TRITON_GEMV is None:
+        import triton
+        import triton.language as tl
+
+        @triton.jit
+        def _w4_gemv_kernel(
+            x_ptr, rec_ptr, sc_ptr, slot_ptr, out_ptr,
+            ROWS: tl.constexpr, K: tl.constexpr, GROUP: tl.constexpr,
+            EB: tl.constexpr, POFF: tl.constexpr, SOFF: tl.constexpr,
+            SHARED_X: tl.constexpr, X_STRIDE: tl.constexpr,
+            BLOCK_K: tl.constexpr,
+        ):
+            """y[e, row] = dot(x[e], bf16(dequant(rec[slot[e]], row))) in fp32."""
+            e = tl.program_id(0)
+            row = tl.program_id(1)
+            slot = tl.load(slot_ptr + e)
+            base = slot * EB
+            p_row = rec_ptr + base + POFF + row * (K // 2)
+            s_row = sc_ptr + slot * (EB // 2) + (SOFF // 2) + row * (K // GROUP)
+            if SHARED_X:
+                x_row = x_ptr
+            else:
+                x_row = x_ptr + e * X_STRIDE
+            acc = tl.zeros([BLOCK_K], dtype=tl.float32)
+            for k0 in tl.static_range(0, K, BLOCK_K):
+                cols = k0 + tl.arange(0, BLOCK_K)
+                pb = tl.load(p_row + (cols // 2))
+                nib = tl.where((cols & 1) == 0, pb & 0x0F, (pb >> 4) & 0x0F).to(tl.int32)
+                q = tl.where(nib > 7, nib - 16, nib).to(tl.float32)
+                sc = tl.load(s_row + (cols // GROUP)).to(tl.float32)
+                w = (q * sc).to(tl.bfloat16).to(tl.float32)
+                xv = tl.load(x_row + cols).to(tl.float32)
+                acc += w * xv
+            y = tl.sum(acc, axis=0)
+            tl.store(out_ptr + e * ROWS + row, y.to(tl.bfloat16))
+
+        _TRITON_GEMV = (triton, _w4_gemv_kernel)
+    return _TRITON_GEMV
+
+
+def gpu_w4_gemv(x: torch.Tensor, rec_u8: torch.Tensor, rec_f16: torch.Tensor,
+                slots: torch.Tensor, out: torch.Tensor, *,
+                rows: int, k: int, group: int, eb: int, poff: int, soff: int,
+                shared_x: bool = True, block_k: int = 256) -> torch.Tensor:
+    """Fused W4 dequant-GEMV for ``ne = slots.numel()`` experts at once.
+
+    ``rec_u8`` is the uint8 arena (record bytes), ``rec_f16`` the same buffer
+    viewed as float16 (for the scales).  ``x`` is [K] (shared_x) or [ne, K];
+    ``out`` is bf16 [ne, rows].  Weights are rounded to bf16 before the
+    multiply, same as unpack-then-F.linear; accumulation is fp32.
+    """
+    triton, kernel = _get_triton_gemv()
+    ne = int(slots.numel())
+    kernel[(ne, rows)](x, rec_u8, rec_f16, slots, out,
+                       ROWS=rows, K=k, GROUP=group, EB=eb, POFF=poff, SOFF=soff,
+                       SHARED_X=shared_x, X_STRIDE=k if not shared_x else 0,
+                       BLOCK_K=block_k, num_warps=4)
+    return out
+
+
 # --------------------------------------------------------------------------
 # layout (bytes offsets) for one expert record
 # --------------------------------------------------------------------------

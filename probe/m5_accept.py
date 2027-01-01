@@ -66,6 +66,9 @@ def main():
     ap.add_argument("--prompt-file", default=r"C:/LLaDA3-ROCm/prompt512.txt")
     ap.add_argument("--q4", default=r"C:/LLaDA3-ROCm/q4")
     ap.add_argument("--out", default=r"C:/LLaDA3-ROCm/m5_accept.json")
+    ap.add_argument("--no-prebuild-graphs", dest="prebuild_graphs",
+                    action="store_false", default=True,
+                    help="capture per-layer expert graphs lazily inside step 1")
     args = ap.parse_args()
 
     from tokenizers import Tokenizer
@@ -100,6 +103,13 @@ def main():
           f"expert_gb={s.expert_bytes/1e9:.2f}  gpu_peak={prefill['gpu_peak_gb']}GB", flush=True)
 
     out_ids = list(ids) + [next_id]
+    warm_s = 0.0
+    if args.prebuild_graphs:
+        torch.cuda.synchronize()
+        tw = time.time()
+        ncap = rt.prebuild_expert_graphs()
+        warm_s = time.time() - tw
+        print(f"[warm] prebuilt {ncap} expert graphs in {warm_s:.2f}s", flush=True)
     steps = []  # (ms, hits, misses, mb)
     torch.cuda.synchronize()
     for step in range(args.new - 1):
@@ -135,6 +145,7 @@ def main():
         config=dict(per_layer=args.per_layer, arena=args.arena, prompt_tokens=len(ids),
                     new_tokens=args.new, final_context=len(out_ids)),
         init_s=round(init_s, 1),
+        graph_warm_s=round(warm_s, 2),
         prefill=prefill,
         decode=dict(steps=n_steps, avg_ms=round(sum(ms) / n_steps, 1),
                     median_ms=round(statistics.median(ms), 1), min_ms=min(ms), max_ms=max(ms),

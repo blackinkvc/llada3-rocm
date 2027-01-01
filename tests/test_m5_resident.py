@@ -56,6 +56,10 @@ def test_resident_q4_matches_streaming_q4():
         shard_dir=SHARD_DIR, layer_limit=3, q4_dir=Q4_DIR,
         per_layer_cache=12, expert_cache=48, resident_layers=True,
     )
+    # pin the bit-exact eager path; the M5g fused-GEMV/graph defaults are
+    # covered separately by test_fused_gemv_path_matches_within_ulp
+    rt_r.use_fused_gemv = False
+    rt_r.use_expert_graph = False
     out_r, logits_r, _ = greedy_generate(rt_r, PROMPT_IDS, new_tokens=3)
 
     assert out_s == out_r
@@ -74,6 +78,8 @@ def test_per_layer_quota_evicts_but_is_exact():
 
     kw = dict(shard_dir=SHARD_DIR, layer_limit=3, q4_dir=Q4_DIR, resident_layers=True)
     rt_small = StreamingLLaDA3(per_layer_cache=4, expert_cache=16, **kw)
+    rt_small.use_fused_gemv = False
+    rt_small.use_expert_graph = False
     out_a, logits_a, _ = greedy_generate(rt_small, PROMPT_IDS, new_tokens=3)
     by_layer = rt_small.pool.by_layer
     assert all(len(d) <= 4 for d in by_layer.values())
@@ -84,6 +90,8 @@ def test_per_layer_quota_evicts_but_is_exact():
     torch.cuda.empty_cache()
 
     rt_big = StreamingLLaDA3(per_layer_cache=128, expert_cache=512, **kw)
+    rt_big.use_fused_gemv = False
+    rt_big.use_expert_graph = False
     out_b, logits_b, _ = greedy_generate(rt_big, PROMPT_IDS, new_tokens=3)
 
     assert out_a == out_b
@@ -103,6 +111,8 @@ def test_packed_arena_matches_bf16_arena():
         rt = StreamingLLaDA3(shard_dir=SHARD_DIR, layer_limit=3, q4_dir=Q4_DIR,
                              per_layer_cache=cap, expert_cache=cap * 40,
                              resident_layers=True, packed_arena=packed)
+        rt.use_fused_gemv = False
+        rt.use_expert_graph = False
         cache = TrackedCache()
         h, cache = rt.forward_step(torch.tensor([PROMPT_IDS]), cache)
         lg = rt.logits(h)[0, -1].float()
@@ -117,6 +127,34 @@ def test_packed_arena_matches_bf16_arena():
     b = run_steps(True, 8)    # packed W4 arena
     assert [t for t, _ in a] == [t for t, _ in b]
     assert _logits_equal([x for _, x in a], [x for _, x in b]) == 0.0
+
+
+@pytest.mark.skipif(not _have_q4(2), reason="q4 layer 2 not quantized / no GPU")
+def test_fused_gemv_path_matches_within_ulp():
+    """M5g default path (fused W4 dequant-GEMV + per-layer CUDA graph).
+
+    fp32 accumulation order differs from unpack + F.linear, so allow <= 1 bf16
+    ulp at typical logit magnitudes; tokens must be identical.
+    """
+    from llada3_rocm.stream_model import StreamingLLaDA3, greedy_generate
+
+    kw = dict(shard_dir=SHARD_DIR, layer_limit=3, q4_dir=Q4_DIR,
+              per_layer_cache=64, expert_cache=256, resident_layers=True)
+
+    rt_ref = StreamingLLaDA3(**kw)
+    assert rt_ref.use_fused_gemv and rt_ref.use_expert_graph
+    rt_ref.use_fused_gemv = False
+    rt_ref.use_expert_graph = False
+    out_a, logits_a, _ = greedy_generate(rt_ref, PROMPT_IDS, new_tokens=3)
+    del rt_ref
+    torch.cuda.empty_cache()
+
+    rt_new = StreamingLLaDA3(**kw)  # defaults: graph + fused GEMV
+    out_b, logits_b, _ = greedy_generate(rt_new, PROMPT_IDS, new_tokens=3)
+    assert out_a == out_b
+    diff = _logits_equal(logits_a, logits_b)
+    assert diff <= 0.0625, f"fused GEMV logits diff too large: {diff}"
+    assert len(rt_new._expert_graphs) > 0  # graphs were actually captured
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="no GPU")

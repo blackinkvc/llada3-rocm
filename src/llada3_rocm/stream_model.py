@@ -260,24 +260,45 @@ def _stream_moe_forward(self, hidden_states):
         uniq = list(dict.fromkeys(order))
         out_by_e = {}
         arena = getattr(rt, "arena", None)
+        outs = None
         if arena is not None:
-            # M5e: packed W4 arena.  Look up slots for all k experts; start the
-            # misses' parallel pinned reads, then run the hits from their slots
-            # (GPU unpack into scratch + MLP) while the reads are in flight.
-            miss_e = []
-            hit_slots = {}
-            for e in uniq:
-                s = arena.lookup(li, e)
-                if s >= 0:
-                    hit_slots[e] = s
-                else:
-                    miss_e.append(e)
-            futs = rt._decode_submit_misses(li, miss_e) if miss_e else None
-            for e, s in hit_slots.items():
-                arena.touch(li, e)
-                out_by_e[e] = rt._packed_expert_mlp(li, s, flat, lim)
-            if miss_e:
-                out_by_e.update(rt._decode_finish_misses_packed(li, miss_e, futs, flat, lim))
+            k_exp = int(rt.config.num_experts_per_tok)
+            if (getattr(rt, "use_expert_graph", False) and len(uniq) == k_exp
+                    and flat.dtype == torch.bfloat16):
+                # M5f: all-hit/miss bookkeeping on the host, then a captured CUDA
+                # graph runs the 8 packed experts (gather -> unpack -> MLP).
+                hit_e = []
+                miss_e = []
+                for e in uniq:
+                    if arena.lookup(li, e) < 0:
+                        miss_e.append(e)
+                    else:
+                        hit_e.append(e)
+                futs = rt._decode_submit_misses(li, miss_e) if miss_e else None
+                for e in hit_e:
+                    arena.touch(li, e)
+                if miss_e:
+                    rt._decode_load_misses_packed(li, miss_e, futs)
+                rows = [arena.lookup(li, e) for e in order]
+                rt._run_expert_graph(li, rows, flat, lim)
+                outs = rt._g_y  # [k, 1, h]
+            else:
+                # M5e eager packed path (fallback / non-bf16 / duplicate experts)
+                miss_e = []
+                hit_slots = {}
+                for e in uniq:
+                    s = arena.lookup(li, e)
+                    if s >= 0:
+                        hit_slots[e] = s
+                    else:
+                        miss_e.append(e)
+                futs = rt._decode_submit_misses(li, miss_e) if miss_e else None
+                for e, s in hit_slots.items():
+                    arena.touch(li, e)
+                    out_by_e[e] = rt._packed_expert_mlp(li, s, flat, lim)
+                if miss_e:
+                    out_by_e.update(rt._decode_finish_misses_packed(li, miss_e, futs, flat, lim))
+                outs = torch.stack([out_by_e[e] for e in order], dim=0)  # [k, 1, h]
         elif rt.q4_dir is not None and rt.decode_batched_load:
             # M5c: split this layer's k experts into hits (compute right away
             # from the arena) and misses; the misses' 3.3MB records are read in
@@ -306,7 +327,8 @@ def _stream_moe_forward(self, hidden_states):
                     seen.add(e)
             for e in uniq:
                 out_by_e[e] = _expert_mlp(exps[e], flat, lim)
-        outs = torch.stack([out_by_e[e] for e in order], dim=0)  # [k, 1, h]
+        if outs is None:
+            outs = torch.stack([out_by_e[e] for e in order], dim=0)  # [k, 1, h]
         y = (outs.type(topk_weight.dtype) * topk_weight.reshape(k, 1, 1)).sum(dim=0).type(flat.dtype)
         y = y.view(bsz, seq_len, h)
         pool.trim(li)
@@ -627,6 +649,13 @@ class StreamingLLaDA3:
         self._dec_pinned: Optional[torch.Tensor] = None
         self._dec_staging: Optional[torch.Tensor] = None
         self._dec_splits = 2
+        # M5f: captured CUDA graph for the 8-expert packed MLP block
+        # M5g: fused W4 dequant-GEMV kernels inside the per-layer graphs
+        self.use_expert_graph = True
+        self.use_fused_gemv = True
+        self._expert_graphs: Dict[object, object] = {}
+        self._expert_graphs_torch: Dict[object, object] = {}
+        self._g_bufs: bool = False
         self.release_after_layer = release_after_layer and not resident_layers
         if resident_layers:
             # M5: all non-expert tensors stay on the device for the whole session
@@ -805,6 +834,178 @@ class StreamingLLaDA3:
             gate = gate.clamp(max=lim)
             up = up.clamp(min=-lim, max=lim)
         return F.linear(gate * up, wd)
+
+    def _decode_load_misses_packed(self, layer_idx: int, experts: List[int], futs) -> None:
+        """Wait for the reads and copy each packed record straight into its slot."""
+        for f in futs:
+            f.result()
+        eb = self.q4_eb
+        n = len(experts)
+        pinned = self._dec_pinned
+        slots = self.arena.slot_view(layer_idx)
+        for j, e in enumerate(experts):
+            slot = self.arena.alloc(layer_idx, e)  # counts the miss / LRU bookkeeping
+            slots[slot].copy_(pinned[j * eb:(j + 1) * eb], non_blocking=True)
+        self.stats.reads += n
+        self.stats.bytes_read += n * eb
+        self.stats.expert_reads += n
+        self.stats.expert_bytes += n * eb
+
+    # ---- captured expert graph (M5f) ------------------------------------
+    def _build_expert_graph_torch(self, lim):
+        """Capture ``k`` packed experts (unpack -> inline MLP) into a CUDA graph.
+
+        All layers share the same shapes, so one graph serves every MoE layer:
+        the host gathers the k records into the fixed staging buffer, copies
+        the 2560-wide hidden into ``_g_flat`` and replays; the graph writes the
+        k expert outputs into ``_g_y``.  Same ops / same kernels as the eager
+        path (bit-identical), but 1 host launch instead of ~100.
+        """
+        k = int(self.config.num_experts_per_tok)
+        dev = self.device
+        eb = self.q4_eb
+        g = self.q4_group
+        mats = self._q4_mats
+        if not self._g_bufs:
+            self._g_stg = torch.empty((k, eb), dtype=torch.uint8, device=dev)
+            self._g_flat = torch.empty((1, self.hidden_size), dtype=torch.bfloat16, device=dev)
+            self._g_y = torch.empty((k, 1, self.hidden_size), dtype=torch.bfloat16, device=dev)
+            self._g_idx = torch.empty((k,), dtype=torch.long, device=dev)
+            self._g_bufs = True
+        stg, flat_buf, y_buf = self._g_stg, self._g_flat, self._g_y
+        scratch = self._ensure_packed_scratch()
+
+        def body():
+            for j in range(k):
+                raw = stg[j]
+                for (name, poff, pbytes, soff, sbytes, rows, cols), out_t in zip(mats, scratch):
+                    packed = raw[poff:poff + pbytes].view(rows, cols // 2)
+                    scales = raw[soff:soff + sbytes].view(torch.float16).reshape(rows, cols // g)
+                    _quant.gpu_unpack_g32(packed, scales, g, out=out_t)
+                gate = F.silu(F.linear(flat_buf, scratch[0]))
+                up = F.linear(flat_buf, scratch[1])
+                if lim is not None:
+                    gate = gate.clamp(max=lim)
+                    up = up.clamp(min=-lim, max=lim)
+                y_buf[j].copy_(F.linear(gate * up, scratch[2]))
+
+        torch.cuda.synchronize()
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            for _ in range(2):
+                body()  # warmup: Triton kernels / allocator pools ready before capture
+        torch.cuda.current_stream().wait_stream(side)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            body()
+        return graph
+
+    def _build_expert_graph(self, layer_idx: int, lim):
+        """Per-layer graph: fused W4 dequant-GEMV for the k routed experts (M5g).
+
+        Reads the packed records directly from the layer's arena slots (no
+        staging gather, no bf16 weight materialisation) with a Triton GEMV
+        per matrix; weights are rounded to bf16 before multiplying, fp32
+        accumulation.  ~1 ulp bf16 differences on ~0.1% of entries vs the
+        unpack+F.linear path (fp32 accumulation order), 5-6x faster.
+        """
+        k = int(self.config.num_experts_per_tok)
+        dev = self.device
+        eb = self.q4_eb
+        g = self.q4_group
+        mats = self._q4_mats
+        if not self._g_bufs:
+            self._g_stg = torch.empty((k, eb), dtype=torch.uint8, device=dev)
+            self._g_flat = torch.empty((1, self.hidden_size), dtype=torch.bfloat16, device=dev)
+            self._g_y = torch.empty((k, 1, self.hidden_size), dtype=torch.bfloat16, device=dev)
+            self._g_idx = torch.zeros((k,), dtype=torch.long, device=dev)
+            self._g_bufs = True
+        flat_buf, y_buf, idx = self._g_flat, self._g_y, self._g_idx
+        rec_u8 = self.arena.slot_view(layer_idx)
+        rec_f16 = rec_u8.view(torch.float16)
+        mo = {name.split(".")[0]: (poff, soff, rows, cols)
+              for (name, poff, pbytes, soff, sbytes, rows, cols) in mats}
+        hp = self.hidden_size
+        ip = mo["up_proj"][2]  # inter size (768)
+
+        def body():
+            g_out = torch.empty((k, ip), dtype=torch.bfloat16, device=dev)
+            u_out = torch.empty((k, ip), dtype=torch.bfloat16, device=dev)
+            d_out = torch.empty((k, hp), dtype=torch.bfloat16, device=dev)
+            _quant.gpu_w4_gemv(flat_buf.view(-1), rec_u8, rec_f16, idx, g_out,
+                               rows=ip, k=hp, group=g, eb=eb,
+                               poff=mo["gate_proj"][0], soff=mo["gate_proj"][1])
+            _quant.gpu_w4_gemv(flat_buf.view(-1), rec_u8, rec_f16, idx, u_out,
+                               rows=ip, k=hp, group=g, eb=eb,
+                               poff=mo["up_proj"][0], soff=mo["up_proj"][1])
+            gate = F.silu(g_out)
+            up = u_out
+            if lim is not None:
+                gate = gate.clamp(max=lim)
+                up = up.clamp(min=-lim, max=lim)
+            act = (gate * up).contiguous()
+            _quant.gpu_w4_gemv(act, rec_u8, rec_f16, idx, d_out,
+                               rows=hp, k=ip, group=g, eb=eb,
+                               poff=mo["down_proj"][0], soff=mo["down_proj"][1],
+                               shared_x=False)
+            y_buf.view(k, hp).copy_(d_out)
+
+        torch.cuda.synchronize()
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            for _ in range(2):
+                body()  # warmup: Triton JIT + allocator pools before capture
+        torch.cuda.current_stream().wait_stream(side)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            body()
+        return graph
+
+    def _run_expert_graph(self, layer_idx: int, rows: List[int], flat: torch.Tensor, lim) -> None:
+        if self.use_fused_gemv:
+            graph = self._expert_graphs.get(layer_idx)
+            if graph is None:
+                graph = self._build_expert_graph(layer_idx, lim)
+                self._expert_graphs[layer_idx] = graph
+        else:
+            graph = self._expert_graphs_torch.get(lim)
+            if graph is None:
+                graph = self._build_expert_graph_torch(lim)
+                self._expert_graphs_torch[lim] = graph
+        self._g_idx.copy_(torch.tensor(rows, dtype=torch.long))
+        if not self.use_fused_gemv:
+            torch.index_select(self.arena.slot_view(layer_idx), 0, self._g_idx, out=self._g_stg)
+        self._g_flat.copy_(flat)
+        graph.replay()
+
+    def prebuild_expert_graphs(self, sync: bool = True) -> int:
+        """Capture every MoE layer's expert graph up front (M5g).
+
+        Normally each layer's graph is captured lazily on the first decode
+        step (a one-off ~4.5 s on the 42-layer model that is counted in the
+        first step's latency).  Calling this after construction moves that
+        one-off cost out of the timed decode loop.  Returns the number of
+        graphs captured.
+        """
+        if not (self.use_expert_graph and self.arena is not None):
+            return 0
+        n = 0
+        for layer_idx in self.pool.moe_layers:
+            lim = self.layers[layer_idx].mlp.expert_swiglu_limit
+            if self.use_fused_gemv:
+                if layer_idx not in self._expert_graphs:
+                    self._expert_graphs[layer_idx] = self._build_expert_graph(layer_idx, lim)
+                    n += 1
+            elif lim not in self._expert_graphs_torch:
+                self._expert_graphs_torch[lim] = self._build_expert_graph_torch(lim)
+                n += 1
+        if sync:
+            torch.cuda.synchronize()
+        return n
 
     def _decode_finish_misses_packed(self, layer_idx: int, experts: List[int], futs,
                                      flat: torch.Tensor, lim) -> Dict[int, torch.Tensor]:

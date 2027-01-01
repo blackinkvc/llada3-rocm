@@ -37,6 +37,8 @@ def main():
     ap.add_argument("--q4-disable", action="store_true", help="use BF16 experts from E: shards instead of W4")
     ap.add_argument("--stream", action="store_true", help="old streaming path (per-forward reload) for A/B")
     ap.add_argument("--eager", action="store_true", help="load every expert of every layer (needs lots of RAM)")
+    ap.add_argument("--no-prebuild-graphs", action="store_true",
+                    help="capture per-layer expert graphs lazily inside step 1")
     args = ap.parse_args()
 
     from tokenizers import Tokenizer
@@ -62,6 +64,11 @@ def main():
     print(f"[init] {init_s:.2f}s layers={rt.num_layers} mode={'stream' if args.stream else 'resident'} "
           f"q4={'off' if q4_dir is None else 'on'} per_layer={args.per_layer}", flush=True)
     print(f"[init] gpu allocated={alloc:.2f}GB", flush=True)
+    if not args.stream and not args.no_prebuild_graphs:
+        torch.cuda.synchronize()
+        tw = time.time()
+        ncap = rt.prebuild_expert_graphs()
+        print(f"[warm] prebuilt {ncap} expert graphs in {time.time()-tw:.2f}s", flush=True)
 
     cache = TrackedCache()
     inp = torch.tensor([ids], dtype=torch.long)
