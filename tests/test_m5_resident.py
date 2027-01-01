@@ -94,6 +94,32 @@ def test_per_layer_quota_evicts_but_is_exact():
     assert snap_big["hit_rate"] >= snap["hit_rate"]
 
 
+@pytest.mark.skipif(not _have_q4(2), reason="q4 layer 2 not quantized / no GPU")
+def test_batched_decode_load_is_bit_identical():
+    """M5c: parallel pinned-read decode misses == per-expert loading, bitwise."""
+    from llada3_rocm.stream_model import StreamingLLaDA3, TrackedCache
+
+    rt = StreamingLLaDA3(shard_dir=SHARD_DIR, layer_limit=3, q4_dir=Q4_DIR,
+                         per_layer_cache=6, expert_cache=24, resident_layers=True)
+
+    def run_steps(batched, n=4):
+        rt.decode_batched_load = batched
+        cache = TrackedCache()
+        h, cache = rt.forward_step(torch.tensor([PROMPT_IDS]), cache)
+        lg = rt.logits(h)[0, -1].float()
+        out = [(int(torch.argmax(lg)), lg)]
+        for _ in range(n):
+            h, cache = rt.forward_step(torch.tensor([[out[-1][0]]]), cache)
+            lg = rt.logits(h)[0, -1].float()
+            out.append((int(torch.argmax(lg)), lg))
+        return out
+
+    a = run_steps(False)
+    b = run_steps(True)
+    assert [t for t, _ in a] == [t for t, _ in b]
+    assert _logits_equal([x for _, x in a], [x for _, x in b]) == 0.0
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="no GPU")
 def test_triton_unpack_matches_reference():
     from llada3_rocm.quant import gpu_unpack_g32, unpack_matrix

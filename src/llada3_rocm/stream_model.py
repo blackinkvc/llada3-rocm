@@ -153,6 +153,75 @@ class StreamStats:
 # --------------------------------------------------------------------------
 # router-first MoE forward (bound onto each official SparseMoeBlock instance)
 # --------------------------------------------------------------------------
+class _Q4Reader:
+    """Thread pool reading q4 expert records into pinned buffers.
+
+    One record is 3.32MB; a single python thread tops out around 2GB/s on C:
+    (per-call latency bound), 8 threads reach ~15GB/s, and a pinned->GPU copy
+    runs at ~50-75GB/s (unified memory) versus 10GB/s for pageable memory.
+    Each worker keeps its own ``FileIO`` handle (thread-local), so ``readinto``
+    fills the pinned tensor memory directly (no intermediate bytes object).
+    """
+
+    def __init__(self, workers: int = 8):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+
+        self._ex = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="q4read")
+        self._local = threading.local()
+
+    def _fh(self, path: str):
+        fhs = getattr(self._local, "fhs", None)
+        if fhs is None:
+            fhs = self._local.fhs = {}
+        fh = fhs.get(path)
+        if fh is None:
+            fh = fhs[path] = open(path, "rb", buffering=0)
+        return fh
+
+    def _read_range(self, path: str, offset: int, dst) -> None:
+        fh = self._fh(path)
+        fh.seek(offset)
+        got = 0
+        ln = len(dst)
+        while got < ln:
+            n = fh.readinto(dst[got:])
+            if not n:
+                raise IOError(f"short read {path}@{offset}")
+            got += n
+
+    def submit(self, path: str, experts: List[int], expert_bytes: int,
+               pinned: torch.Tensor) -> list:
+        """Start reading ``experts[i]`` into ``pinned[i*eb:(i+1)*eb]``; returns futures."""
+        specs = [(e * expert_bytes, i * expert_bytes, expert_bytes)
+                 for i, e in enumerate(experts)]
+        return self.submit_ranges(path, specs, pinned)
+
+    def submit_ranges(self, path: str, specs: list, pinned: torch.Tensor) -> list:
+        """Read arbitrary ``(file_offset, dst_offset, length)`` ranges from ``pinned``.
+
+        Splitting one expert record across several ranges lets a small number of
+        misses saturate the drive with the whole pool (one 3.3MB read per thread
+        is latency-bound at ~1.9GB/s; 8 threads reach ~15GB/s).
+        """
+        buf = memoryview(pinned.numpy())
+        futs = []
+        for off, dst_off, ln in specs:
+            futs.append(self._ex.submit(self._read_range, path, off,
+                                        buf[dst_off:dst_off + ln]))
+        return futs
+
+
+def _expert_mlp(exp, flat: torch.Tensor, lim) -> torch.Tensor:
+    """Inline LLaDA3MoeMLP.forward for one expert (same ops, same order)."""
+    gate = F.silu(F.linear(flat, exp.gate_proj.weight))
+    up = F.linear(flat, exp.up_proj.weight)
+    if lim is not None:
+        gate = gate.clamp(max=lim)
+        up = up.clamp(min=-lim, max=lim)
+    return F.linear(gate * up, exp.down_proj.weight)
+
+
 def _stream_moe_forward(self, hidden_states):
     """Router-first streaming MoE.
 
@@ -162,39 +231,63 @@ def _stream_moe_forward(self, hidden_states):
       numpy syncs), used both to pick the experts to materialise and to group
       tokens per expert;
     * the per-expert dispatch is done on the host numpy arrays with tiny
-      gather / index puts, so the GPU queue never stalls mid-layer.
+      gather / index puts, so the GPU queue never stalls mid-layer;
+    * prefill (n_tok > 1) on a W4 q4 store uses the expert-major path
+      (:meth:`StreamingLLaDA3._prefill_moe_layer`): parallel reads into pinned
+      memory, batched H2D, inline GPU unpack + MLP per expert.
     """
     identity = hidden_states
     bsz, seq_len, h = hidden_states.shape
     topk_idx, topk_weight, router_logits = self.gate(hidden_states)  # router-first
     pool = self._m3_pool
     li = self._m3_layer_idx
+    rt = pool.rt
     n_tok, k = topk_idx.shape
+    if n_tok > 1 and rt.prefill_expert_major and rt.q4_dir is not None:
+        y = rt._prefill_moe_layer(self, hidden_states, topk_idx, topk_weight)
+        if self.config.num_shared_experts is not None:
+            y = y + self.shared_experts(identity)
+        return y, (router_logits.view(bsz, seq_len, -1), topk_idx.view(bsz, seq_len, -1))
+
     idx_cpu = topk_idx.cpu().numpy()
     flat = hidden_states.reshape(-1, h)
     if n_tok == 1:
         # decode fast path: every selected expert sees the same single token, so
         # no per-expert gather index tensors (== no tiny H2D copies per expert).
         order = idx_cpu[0].tolist()  # k distinct expert ids, in k order
-        seen = set()
-        for e in order:
-            if e not in seen:
-                pool.ensure(li, e)
-                seen.add(e)
-        # inline LLaDA3MoeMLP.forward (skips the nn.Module.__call__ layer for the
-        # 8 experts x 40 layers = 320 calls per token); same ops, same order.
         exps = self.experts
         lim = self.expert_swiglu_limit
-        outs = []
-        for e in order:
-            exp = exps[e]
-            gate = F.silu(F.linear(flat, exp.gate_proj.weight))
-            up = F.linear(flat, exp.up_proj.weight)
-            if lim is not None:
-                gate = gate.clamp(max=lim)
-                up = up.clamp(min=-lim, max=lim)
-            outs.append(F.linear(gate * up, exp.down_proj.weight))
-        outs = torch.stack(outs, dim=0)  # [k, 1, h]
+        uniq = list(dict.fromkeys(order))
+        out_by_e = {}
+        if rt.q4_dir is not None and rt.decode_batched_load:
+            # M5c: split this layer's k experts into hits (compute right away
+            # from the arena) and misses; the misses' 3.3MB records are read in
+            # parallel into pinned memory *while* the hit experts run on the
+            # GPU, then one pinned->GPU block copy + GPU unpack materialises
+            # them (same bf16 weights -> bit-identical to per-expert loading).
+            miss_e = []
+            for e in uniq:
+                if pool.is_loaded(li, e):
+                    pool.touch(li, e)
+                    out_by_e[e] = _expert_mlp(exps[e], flat, lim)
+                else:
+                    miss_e.append(e)
+            if miss_e:
+                futs = rt._decode_submit_misses(li, miss_e)
+                for e in miss_e:
+                    pool.register_miss(li, e)  # weights arrive in _decode_finish_misses
+                rt._decode_finish_misses(li, miss_e, futs)
+                for e in miss_e:
+                    out_by_e[e] = _expert_mlp(exps[e], flat, lim)
+        else:
+            seen = set()
+            for e in order:
+                if e not in seen:
+                    pool.ensure(li, e)
+                    seen.add(e)
+            for e in uniq:
+                out_by_e[e] = _expert_mlp(exps[e], flat, lim)
+        outs = torch.stack([out_by_e[e] for e in order], dim=0)  # [k, 1, h]
         y = (outs.type(topk_weight.dtype) * topk_weight.reshape(k, 1, 1)).sum(dim=0).type(flat.dtype)
         y = y.view(bsz, seq_len, h)
         pool.trim(li)
@@ -255,11 +348,44 @@ class ExpertLRU:
         else:
             mod = self.rt.layers[layer_idx].mlp.experts[e]
             self.rt._load_into(mod, self._prefix(layer_idx, e), kind="expert")
+        self.register_miss(layer_idx, e)
+
+    def register_miss(self, layer_idx: int, e: int) -> None:
+        """Bookkeeping for a miss whose weights were loaded outside ``ensure``."""
         self.rt.stats.expert_misses += 1
         self.rt.stats.per_layer_experts.setdefault(layer_idx, set()).add(e)
-        self.lru[key] = None
+        self.lru[(layer_idx, e)] = None
         if self.per_layer_capacity:
             self.by_layer.setdefault(layer_idx, OrderedDict())[e] = None
+
+    def touch(self, layer_idx: int, e: int) -> None:
+        """Count a hit on an already-materialised expert (recency update + stats)."""
+        self.lru.move_to_end((layer_idx, e))
+        if self.per_layer_capacity:
+            self.by_layer[layer_idx].move_to_end(e)
+        self.rt.stats.expert_hits += 1
+
+    def commit_prefill(self, layer_idx: int, desired_order: List[int]) -> None:
+        """After an expert-major prefill layer, keep exactly ``desired_order``.
+
+        ``desired_order`` lists the experts to retain in LRU order (least
+        recently / least used first).  Experts of this layer that were
+        materialised transiently are not in the pool at all; this only evicts
+        stale cached entries and registers the newly kept ones.
+        """
+        if not self.per_layer_capacity:
+            self.trim()
+            return
+        want = set(desired_order)
+        d = self.by_layer.setdefault(layer_idx, OrderedDict())
+        for e in list(d.keys()):
+            self.lru.pop((layer_idx, e), None)
+            if e not in want:
+                to_meta(self.rt.layers[layer_idx].mlp.experts[e])
+        for e in desired_order:
+            self.lru[(layer_idx, e)] = None
+            self.lru.move_to_end((layer_idx, e))
+        self.by_layer[layer_idx] = OrderedDict((e, None) for e in desired_order)
 
     def trim(self, layer_idx: Optional[int] = None) -> None:
         """Evict least-recently-used experts down to the capacity/quota.
@@ -365,6 +491,18 @@ class StreamingLLaDA3:
         # eager reference simply pre-fills it (capacity = #experts) so no eviction.
         self.patch_moe = patch_moe
         self.resident_layers = resident_layers
+        # M5b: expert-major prefill path (bulk parallel reads + GPU unpack)
+        self.prefill_expert_major = True
+        self.prefill_chunk = 32
+        self._q4_reader: Optional[_Q4Reader] = None
+        self._prefill_bufs: List[torch.Tensor] = []
+        self._prefill_staging: Optional[torch.Tensor] = None
+        self._prefill_scratch: Optional[List[torch.Tensor]] = None
+        # M5c: batched parallel pinned reads for decode misses
+        self.decode_batched_load = True
+        self._dec_pinned: Optional[torch.Tensor] = None
+        self._dec_staging: Optional[torch.Tensor] = None
+        self._dec_splits = 2
         self.release_after_layer = release_after_layer and not resident_layers
         if resident_layers:
             # M5: all non-expert tensors stay on the device for the whole session
@@ -458,6 +596,207 @@ class StreamingLLaDA3:
         self.stats.bytes_read += eb
         self.stats.expert_reads += 1
         self.stats.expert_bytes += eb
+
+    # ---- batched decode misses (M5c) ------------------------------------
+    def _decode_submit_misses(self, layer_idx: int, experts: List[int]):
+        """Start parallel pinned reads for ``experts`` of ``layer_idx`` (decode).
+
+        Each record is split into ``_dec_splits`` ranges so that even 2-3
+        misses keep the reader pool busy.  Returns the futures; the pinned
+        buffer is reused by the next call, which is safe because every layer
+        syncs on ``topk_idx.cpu()`` before submitting (so the previous
+        layer's block copy has already run on the stream).
+        """
+        eb = self.q4_eb
+        n = len(experts)
+        if self._dec_pinned is None or self._dec_pinned.numel() < n * eb:
+            cap = max(n, 8)
+            self._dec_pinned = torch.empty(cap * eb, dtype=torch.uint8, pin_memory=True)
+            self._dec_staging = torch.empty(cap * eb, dtype=torch.uint8, device=self.device)
+        if self._q4_reader is None:
+            self._q4_reader = _Q4Reader(8)
+        path = _quant.q4_layer_path(self.q4_dir, layer_idx)
+        step = -(-eb // max(1, int(self._dec_splits)))
+        specs = []
+        for j, e in enumerate(experts):
+            base, dst0 = e * eb, j * eb
+            for off in range(0, eb, step):
+                specs.append((base + off, dst0 + off, min(step, eb - off)))
+        return self._q4_reader.submit_ranges(path, specs, self._dec_pinned)
+
+    def _decode_finish_misses(self, layer_idx: int, experts: List[int], futs) -> None:
+        """Wait for the reads, block-copy pinned->GPU, GPU-unpack into the arena."""
+        for f in futs:
+            f.result()
+        eb = self.q4_eb
+        n = len(experts)
+        staging = self._dec_staging
+        staging[:n * eb].copy_(self._dec_pinned[:n * eb], non_blocking=True)
+        g = self.q4_group
+        experts_mod = self.layers[layer_idx].mlp.experts
+        for j, e in enumerate(experts):
+            raw = staging[j * eb:(j + 1) * eb]
+            sd = {}
+            for name, poff, pbytes, soff, sbytes, rows, cols in self._q4_mats:
+                packed = raw[poff:poff + pbytes].view(rows, cols // 2)
+                scales = raw[soff:soff + sbytes].view(torch.float16).reshape(rows, cols // g)
+                sd[name] = _quant.gpu_unpack_g32(packed, scales, g)
+            mod = experts_mod[e]
+            res = mod.load_state_dict(sd, strict=False, assign=True)
+            if res.missing_keys or res.unexpected_keys:
+                raise RuntimeError(
+                    f"decode q4 assign mismatch layer {layer_idx} expert {e}: "
+                    f"missing={res.missing_keys[:4]} unexpected={res.unexpected_keys[:4]}")
+        self.stats.reads += n
+        self.stats.bytes_read += n * eb
+        self.stats.expert_reads += n
+        self.stats.expert_bytes += n * eb
+
+    # ---- expert-major prefill (M5b) -------------------------------------
+    def _prefill_moe_layer(self, mlp, hidden_states, topk_idx, topk_weight):
+        """Expert-major prefill MoE for one layer.
+
+        Groups the ``n_tok * k`` (token, expert) pairs by expert and sweeps the
+        unique experts once (ascending id):
+        * experts already materialised in the arena are computed from module
+          weights (no unpack);
+        * missing experts are read in parallel chunks into pinned buffers
+          (8 threads, ~15GB/s), copied as one block into a GPU staging buffer
+          (~50GB/s) and unpacked on the GPU into the parameter tensors (kept
+          competitors) or into scratch buffers (transient);
+        * the chosen expert's token subset runs the inline MLP (same ops as
+          ``LLaDA3MoeMLP.forward``) and is written back to its (token, k)
+          slots, so the final weighted sum over k is bit-identical to the
+          official ``moe_infer``.
+
+        At the end of the layer only the ``per_layer_capacity`` most-used
+        experts are retained in the arena (LRU); the rest are discarded.
+        """
+        pool = mlp._m3_pool
+        li = mlp._m3_layer_idx
+        bsz, n_tok, h = hidden_states.shape
+        k = topk_idx.shape[1]
+        n_pairs = n_tok * k
+        dev = hidden_states.device
+        flat = hidden_states.reshape(-1, h)
+        idx_cpu = topk_idx.cpu().numpy().astype(np.int64)
+        flat_idx = idx_cpu.reshape(-1)
+        order = np.argsort(flat_idx, kind="stable")
+        sorted_e = flat_idx[order]
+        uniq, starts, counts = np.unique(sorted_e, return_index=True, return_counts=True)
+        # expert id -> (a, b) span in the sorted pair order
+        span = {int(e): (int(a), int(a) + int(c)) for e, a, c in zip(uniq, starts, counts)}
+
+        quota = pool.per_layer_capacity
+        if quota:
+            n_keep = min(int(quota), int(uniq.size))
+            # most-used first (tie: later last occurrence) -> keep, LRU order = least used first
+            sel = np.lexsort(((starts + counts - 1), counts))[::-1][:n_keep]
+            desired_order = [int(uniq[i]) for i in sel[::-1]]
+            desired = set(desired_order)
+        else:
+            desired_order, desired = [], set()
+
+        # outs are produced in expert-sorted (stable pair) order; ``inv`` maps
+        # each original (token, k) pair slot back to its sorted position
+        # (official moe_infer: ``new_x[idxs] = outs``).
+        outs_sorted = torch.empty((n_pairs, h), dtype=flat.dtype, device=dev)
+        order_gpu = torch.from_numpy(order).to(dev)
+        inv_gpu = torch.from_numpy(np.argsort(order).astype(np.int64)).to(dev)
+        rows_all = torch.div(order_gpu, k, rounding_mode="floor")
+        if self._prefill_scratch is None:
+            self._prefill_scratch = [
+                torch.empty((rows, cols), dtype=torch.bfloat16, device=dev)
+                for (_, _, _, _, _, rows, cols) in self._q4_mats
+            ]
+        scratch = self._prefill_scratch
+        experts_mod = mlp.experts
+        lim = mlp.expert_swiglu_limit
+        g = self.q4_group
+        mats = self._q4_mats
+
+        def run(e, wg, wu, wd):
+            a, b = span[e]
+            xe = flat.index_select(0, rows_all[a:b])
+            gate = F.silu(F.linear(xe, wg))
+            up = F.linear(xe, wu)
+            if lim is not None:
+                gate = gate.clamp(max=lim)
+                up = up.clamp(min=-lim, max=lim)
+            outs_sorted[a:b] = F.linear(gate * up, wd)
+
+        hit_list = []
+        miss_e = []
+        for e in uniq.tolist():
+            if pool.is_loaded(li, e):
+                hit_list.append(e)
+            else:
+                miss_e.append(e)
+        for e in hit_list:
+            mod = experts_mod[e]
+            pool.touch(li, e)
+            run(e, mod.gate_proj.weight, mod.up_proj.weight, mod.down_proj.weight)
+
+        if miss_e:
+            eb = self.q4_eb
+            path = _quant.q4_layer_path(self.q4_dir, li)
+            chunk = int(self.prefill_chunk)
+            if not self._prefill_bufs:
+                self._prefill_bufs = [
+                    torch.empty(chunk * eb, dtype=torch.uint8, pin_memory=True),
+                    torch.empty(chunk * eb, dtype=torch.uint8, pin_memory=True),
+                ]
+                self._prefill_staging = torch.empty(chunk * eb, dtype=torch.uint8, device=dev)
+            bufs = self._prefill_bufs
+            staging = self._prefill_staging
+            if self._q4_reader is None:
+                self._q4_reader = _Q4Reader(8)
+            reader = self._q4_reader
+            n_chunks = (len(miss_e) + chunk - 1) // chunk
+
+            def submit(ci):
+                return reader.submit(path, miss_e[ci * chunk:(ci + 1) * chunk], eb, bufs[ci % 2])
+
+            pending = submit(0)
+            for ci in range(n_chunks):
+                part = miss_e[ci * chunk:(ci + 1) * chunk]
+                for f in pending:
+                    f.result()
+                npart = len(part)
+                staging[:npart * eb].copy_(bufs[ci % 2][:npart * eb], non_blocking=False)
+                if ci + 1 < n_chunks:
+                    pending = submit(ci + 1)  # reads overlap the compute below
+                for j, e in enumerate(part):
+                    raw = staging[j * eb:(j + 1) * eb]
+                    if e in desired:
+                        sd = {}
+                        for name, poff, pbytes, soff, sbytes, rows, cols in mats:
+                            packed = raw[poff:poff + pbytes].view(rows, cols // 2)
+                            scales = raw[soff:soff + sbytes].view(torch.float16).reshape(rows, cols // g)
+                            sd[name] = _quant.gpu_unpack_g32(packed, scales, g)
+                        mod = experts_mod[e]
+                        res = mod.load_state_dict(sd, strict=False, assign=True)
+                        if res.missing_keys or res.unexpected_keys:
+                            raise RuntimeError(f"prefill q4 assign mismatch L{li} e{e}")
+                        run(e, mod.gate_proj.weight, mod.up_proj.weight, mod.down_proj.weight)
+                    else:
+                        for (name, poff, pbytes, soff, sbytes, rows, cols), out_t in zip(mats, scratch):
+                            packed = raw[poff:poff + pbytes].view(rows, cols // 2)
+                            scales = raw[soff:soff + sbytes].view(torch.float16).reshape(rows, cols // g)
+                            _quant.gpu_unpack_g32(packed, scales, g, out=out_t)
+                        run(e, scratch[0], scratch[1], scratch[2])
+                    self.stats.reads += 1
+                    self.stats.bytes_read += eb
+                    self.stats.expert_reads += 1
+                    self.stats.expert_bytes += eb
+                    self.stats.expert_misses += 1
+                    self.stats.per_layer_experts.setdefault(li, set()).add(e)
+
+        pool.commit_prefill(li, desired_order)
+        new_x = outs_sorted.index_select(0, inv_gpu).view(n_tok, k, h)
+        y = (new_x.type(topk_weight.dtype).mul_(topk_weight.unsqueeze(-1)).sum(dim=1)
+             .type(new_x.dtype))
+        return y.view(bsz, n_tok, h)
 
     # ---- per-layer streaming -------------------------------------------
     def _load_layer(self, i: int) -> None:

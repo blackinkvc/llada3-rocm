@@ -1,6 +1,7 @@
 # M5 进展笔记：常驻非专家 + 每层配额专家 arena + W4 g32 单步
 
-> 状态：M5a 完成并实测 42 层 200 token 连续生成（W4 g32 专家 + BF16 非专家常驻 GPU）。
+> 状态：M5a 完成并实测 42 层 200 token 连续生成；M5b（expert-major prefill）与
+> M5c（decode 批量 pinned 读）完成后：**512-token prefill 16.7–17.4s，稳态 decode 2.58 tok/s**。
 > 线路：`C:\LLaDA3-ROCm\q4`（40 层 W4，64GB），BF16 分片只在 init 时读一次非专家（5.63GB）。
 
 ## 1. 设计（`src/llada3_rocm/stream_model.py`）
@@ -58,13 +59,13 @@ that requires basic geographical knowledge. The correct answer is Paris.\n
 | 项 | 门槛 | 实测 |
 |---|---|---|
 | GPU 侧内存 | ≤40GB | 34.4GB（200 token 末 37.8GB） ✓ |
-| 速度 | ≥2 tok/s | 稳态 1.7–2.1 tok/s（受后台 CPU 负载 70% 影响波动，min 274ms=3.6 tok/s） △ 接近 |
+| 速度 | ≥2 tok/s | **2.58 tok/s**（M5c，200 token 平均 387.4ms，min 255.6ms） ✓ |
 | 均盘读 | ≤0.50GB/token（目标 0.35） | **0.31 GB/token** ✓ |
 | 命中率 | ≥60% | **71.6%** ✓ |
-| 连续 200 token | 不崩 | ✓（rc=0） |
-| 512-token prompt TTFT | ≤60s | 未测（按 200 token 唯一专家 ~230/层推算约 20k miss×2.7ms≈54s + 计算，预计 60–90s，待专门优化 prefill） |
+| 连续 200 token | 不崩 | ✓（rc=0，输出与 M5a 完全一致） |
+| 512-token prompt TTFT | ≤60s | **16.7–17.4s**（M5b，504-token prompt） ✓ |
 
-## 4. 下一步（M5 余项 / M6）
+## 4. 下一步（原始假设；第 1/2 项已在 §5/§6 完成）
 
 1. **512-token prefill / TTFT**：现在 prefill 会把该层 512 个 token 触达的专家全部 materialise
    （单层峰值 ~6GB），且 `n_tok>1` 走逐专家 Python gather 循环。优化方向：prefill 专用
@@ -76,3 +77,37 @@ that requires basic geographical knowledge. The correct answer is Paris.\n
    - 或继续抠 gate/topk（~30ms）与注意力（fla 内核 ~80ms）。
 3. **E: 盘风险**：T7 在持续 IO 下已多次瞬断（23:06/23:11/00:0x/12:30+），已给 `weights.py` 加读重试、
    下载日志迁移到 C:；BF16 分片内容无校验和，长期依赖前建议换线/换口或做抽样内容校验。
+
+## 5. M5b：expert-major prefill（TTFT 57.6s → 16.7–17.4s，504-token prompt）
+
+- **新路径** `_prefill_moe_layer`（n_tok>1 且 q4 专家）：`_Q4Reader` 8 线程把
+  **8 次 `readinto` 直写 pinned 缓冲**（单线程 3.32MB 仅 1.9GB/s，8 线程 ~15GB/s），
+  按 32 专家一块双缓冲，整块 pinned→GPU H2D（~50–75GB/s，pageable 仅 10GB/s），
+  GPU 上 Triton 反量化；未缓存的专家解到 scratch 直接算，层末只保留 token 数最高的
+  `per_layer_capacity` 个专家进 LRU（`commit_prefill`）。
+- **归约顺序**：按 `(token,k)` 回填后对 k 求和（还原官方 `moe_infer: new_x[idxs] = outs`），
+  必须带**逆置换** `out_pairs[order_gpu] = out_sorted`（少了它 5 token 小测过、504 token maxdiff 12）。
+- 实测：504-token prefill **16.7–17.4s**（MoE 14.8s、10,791 miss、attention/rest 1.9s），
+  baseline（处处 stream）57.6s（MoE 45.4s）→ **2.3–3.3×**；同轮同实例 A/B 新 17.35s vs 旧 40.44s。
+  与旧路径 42 层 logits **maxdiff 0.0**（逐位一致，N=5/40/504 全过）。
+- `weights.read_bytes` 重试修复：`open()` 失败也在重试循环内捕获 OSError（E: 瞬断时不再直接抛
+  FileNotFoundError），重试 6 次、间隔 0.3+0.5·attempt。
+
+## 6. M5c：decode 批量 miss 加载（稳态 566ms/步 → 387ms/步，1.77 → 2.58 tok/s）
+
+- 剖析（`probe/m5_step_profile.py`，24 步预热后 4 步）：稳态 **566ms/步 = miss 加载 349ms（62%）
+  + attention/其它 217ms**；每步 115–148 miss × ~3.0ms（单线程读 1.8 + pageable H2D 1.0–1.4
+  + unpack 0.15/矩阵）。命中率 71.6% 不变，所以关键是压低单个 miss 成本。
+- 方案（decode n_tok==1，`rt.decode_batched_load=True`）：
+  1. gate 后按 `is_loaded` 把本层 k 个专家切成 hit / miss；
+  2. hit 先启动 GPU 计算，同时 miss 的 3.3MB 记录按 `_dec_splits=2` 段由 8 线程池**并行 pinned 读**
+     （`_Q4Reader.submit_ranges`）；~3 miss → 6 个 1.66MB 任务一波读完 ≈ 0.9ms；
+  3. 一条 `staging[:n*eb].copy_(pinned, non_blocking=True)` 整块 H2D → GPU 按切片 Triton unpack →
+     `load_state_dict(assign=True)`；随后算 miss 专家；
+  4. 统计/LRU 走 `pool.register_miss`（与 `ensure` 相同的配额记账），层末照常 `trim(li)`。
+- 实测（`--per-layer 64 --new 200`）：**平均 387.4ms/token = 2.58 tok/s**（min 255.6ms，max 890.1ms），
+  200 token 输出文本、hit/miss 计数（46,384/18,450，hit 71.5%）与 M5a **完全相同**；
+  `gpu_alloc 37.9GB`。`probe/m5c_verify.py`：13 步逐步 logits **maxdiff 0.0**。
+- 单测新增 `test_batched_decode_load_is_bit_identical`（逐 4 步 decode，开关对比位一致）。
+- 剩余：387ms = miss（~100/步 × ~1.2ms）+ attention/其它 ~217ms；再提速需压 attention/gate
+  调度（~40 次/步同步 + 2000+ 小 kernel）或 W4 packed arena（同显存 4× 槽位）。

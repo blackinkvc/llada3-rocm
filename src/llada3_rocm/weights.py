@@ -97,21 +97,24 @@ class SafetensorsFile:
     def read_bytes(self, key: str) -> bytes:
         info = self.tensors[key]
         last = None
-        for attempt in range(6):
+        for attempt in range(8):
             try:
+                if self._fh is None or self._fh.closed:
+                    self._fh = open(self.path, "rb")
                 self._fh.seek(self.data_start + info.begin)
                 data = self._fh.read(info.nbytes)
                 if len(data) != info.nbytes:
                     raise IOError(f"short read for {key} in {self.path}")
                 return data
-            except OSError as e:  # transient USB / exFAT glitch (Errno 22, 1117, ...)
+            except OSError as e:  # transient USB / exFAT glitch (Errno 22, 1117, or FileNotFound when the disk drops)
                 last = e
-                time.sleep(0.3 + 0.5 * attempt)
+                time.sleep(0.5 + 0.75 * attempt)
                 try:
-                    self._fh.close()
+                    if self._fh is not None:
+                        self._fh.close()
                 except Exception:  # noqa: BLE001
                     pass
-                self._fh = open(self.path, "rb")
+                self._fh = None  # reopen on next attempt
         raise last
 
     def tensor(self, key: str, dtype: Optional[torch.dtype] = None) -> torch.Tensor:
