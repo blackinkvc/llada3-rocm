@@ -210,3 +210,19 @@ that requires basic geographical knowledge. The correct answer is Paris.\n
 - 42 层实测：启动 ~20s；贪心 "capital of France"→`Paris`（冷 6.3s / 暖 1.33s，流式=非流式）；thinking 正确拆分；
   stop 截断正常；self-spec 暖态 3.9 tok/s / tpf 2.5（同题 AR 3.6）。回归 29 passed。
 - 注意：少样本近并列（top-2 logits 在 bf16 下相等）时 self-spec 贪心可能与 AR 分叉（数值噪声）；默认引擎 AR。
+
+## 13. M8 多轮前缀状态缓存（详见 `docs/M8_REPORT.md`）
+
+- 新增 `src/llada3_rocm/prefix_cache.py`：`snapshot_cache` / `restore_cache` 深拷贝 `TrackedCache`
+  （KDA 递推状态 `[1,32,128,128]` fp32 + 3 个短卷积状态 + MLA KV），`PrefixCache` 按 token id 前缀做 LRU
+  （`max_entries=4, min_prefix=32, max_bytes=1.2GB`）；恢复时须给 `DynamicLayer` 设 `is_initialized=True`，
+  否则官方 `update()` 的 lazy-init 会清空 MLA KV。
+- `server.py`：`ChatEngine.prefix_cache`；AR 与 self-spec 两条 token 流都支持 `cache=restored, start=reused`；
+  AR prefill 后、self-spec prefill `prompt[:-1]` 后各存一份快照，请求结束再存最终状态；`usage` 加
+  `prompt_tokens_details.cached_tokens`，`/v1/status` 加 `prefix_cache`；CLI `--no-prefix-cache /
+  --prefix-entries / --prefix-min / --prefix-max-mb`。
+- 42 层实测（`probe/m8_prefix_bench.py`，greedy，max_new=32）：turn1 prompt 88 / cached 68，TTFT 4.337→**1.443s**；
+  turn2 prompt 137 / cached 114，TTFT 4.521→**1.578s**；4 条快照（T=88/114/137/168）共 380MB。
+  HTTP 流式冒烟：turn2 `cached_tokens=39`，`/v1/status.prefix_cache` 正常。
+- `tests/test_m8_prefix_cache.py` 6 项（快照隔离、LRU/预算、6 层 KDA+MLA 恢复等价、AR/self-spec 多轮命中）；
+  回归 M8+M7+M6+M5+quant = 35 passed。命中前缀缓存时 bf16 舍入与冷跑不同，近并列 token 可能分叉（同 M7 §2.1）。

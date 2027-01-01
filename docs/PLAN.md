@@ -268,6 +268,14 @@ E:\LLaDA3-ROCm\                 # 项目根（不进 git）
   注：近并列（top-2 gap≈0）时 self-spec 贪心可能与 AR 分叉（数值噪声，非 bug）。**视觉塔未做**（图像输入 400）
   → `docs/M7_REPORT.md`
 
+### M8（后续）多轮前缀状态缓存
+- **状态（2027-01-01）✅**：`src/llada3_rocm/prefix_cache.py`——深拷贝 `TrackedCache` 每层状态（KDA 递推
+  `[1,32,128,128]` fp32 + 3 个短卷积状态；MLA KV `[1,32,T,192]/[1,32,T,128]`），按 token id 前缀做 LRU
+  （`entries=4` / `min_prefix=32` / 1200MB 预算）。`server.py` 的 AR 与 self-spec 路径均接入：请求开始时
+  找最长完全相等前缀并克隆恢复，只 prefill suffix；每轮 prompt 后与结束各存快照；`usage` 加
+  `prompt_tokens_details.cached_tokens`，`/v1/status` 加 `prefix_cache`。42 层多轮实测 TTFT 4.4s→1.5s（~3×），
+  4 条快照 380MB；`tests/test_m8_prefix_cache.py` 6 项，回归 35 passed → `docs/M8_REPORT.md`
+
 ---
 
 ## 6. 风险登记表（v0.2）

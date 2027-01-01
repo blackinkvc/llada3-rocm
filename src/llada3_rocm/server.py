@@ -39,6 +39,7 @@ from .stream_model import (
     TrackedCache,
 )
 from . import selfspec as ss
+from .prefix_cache import PrefixCache
 
 DEFAULT_Q4_DIR = r"C:/LLaDA3-ROCm/q4"
 DEFAULT_MODEL_NAME = "llada3-air"
@@ -265,10 +266,12 @@ class ChatEngine:
                  model_name: str = DEFAULT_MODEL_NAME, engine: str = "ar",
                  width: int = 8, default_thinking: bool = False,
                  stop_ids: Optional[Sequence[int]] = None,
-                 create_time: Optional[int] = None):
+                 create_time: Optional[int] = None,
+                 prefix_cache: Optional[PrefixCache] = None):
         from tokenizers import Tokenizer
 
         self.rt = rt
+        self.prefix_cache = prefix_cache if prefix_cache is not None else PrefixCache()
         self.model_name = model_name
         self.engine = engine
         self.width = int(width)
@@ -303,31 +306,56 @@ class ChatEngine:
     # ---- token streams ------------------------------------------------
     def _ar_tokens(self, prompt_ids: List[int], max_tokens: int, temperature: float,
                    top_k: int, top_p: float, gen: torch.Generator,
-                   abort: Optional[threading.Event]) -> Iterator[int]:
+                   abort: Optional[threading.Event],
+                   cache: Optional[TrackedCache] = None, start: int = 0,
+                   stats: Optional[Dict[str, Any]] = None,
+                   pc: Optional[PrefixCache] = None) -> Iterator[int]:
         rt = self.rt
-        cache = TrackedCache()
-        h, cache = rt.forward_step(torch.tensor([prompt_ids], dtype=torch.long), cache)
-        logits = rt.logits(h).float()[0, -1].cpu()
-        for i in range(max_tokens):
-            if abort is not None and abort.is_set():
-                return
-            nxt = pick_token(logits, temperature, top_k, top_p, gen)
-            yield nxt
-            if nxt in self.stop_ids or i + 1 >= max_tokens:
-                return
-            if abort is not None and abort.is_set():
-                return
-            h, cache = rt.forward_step(torch.tensor([[nxt]], dtype=torch.long), cache)
+        stats = stats if stats is not None else {}
+        if cache is None:
+            cache = TrackedCache()
+            start = 0
+        cache_ids: List[int] = [int(t) for t in prompt_ids[:start]]
+        suffix = prompt_ids[start:]
+        try:
+            h, cache = rt.forward_step(torch.tensor([suffix], dtype=torch.long), cache)
+            cache_ids.extend(int(t) for t in suffix)
+            if pc is not None and not pc.has(cache_ids):
+                pc.save(cache_ids, cache)  # snapshot right after the prompt
             logits = rt.logits(h).float()[0, -1].cpu()
+            for i in range(max_tokens):
+                if abort is not None and abort.is_set():
+                    return
+                nxt = pick_token(logits, temperature, top_k, top_p, gen)
+                yield nxt
+                if nxt in self.stop_ids or i + 1 >= max_tokens:
+                    return
+                if abort is not None and abort.is_set():
+                    return
+                h, cache = rt.forward_step(torch.tensor([[nxt]], dtype=torch.long), cache)
+                cache_ids.append(int(nxt))
+                logits = rt.logits(h).float()[0, -1].cpu()
+        finally:
+            stats["cache"] = cache
+            stats["cache_ids"] = cache_ids
 
     def _selfspec_tokens(self, prompt_ids: List[int], max_tokens: int, width: int,
                          abort: Optional[threading.Event],
-                         stats: Dict[str, Any]) -> Iterator[int]:
+                         stats: Dict[str, Any],
+                         cache: Optional[TrackedCache] = None, start: int = 0,
+                         pc: Optional[PrefixCache] = None) -> Iterator[int]:
         """Greedy self-speculative token stream (M6 preview/verify rounds)."""
         rt = self.rt
-        cache = TrackedCache()
-        if len(prompt_ids) > 1:
-            rt.forward_step(torch.tensor([prompt_ids[:-1]], dtype=torch.long), cache)
+        if cache is None:
+            cache = TrackedCache()
+            start = 0
+        cache_ids: List[int] = [int(t) for t in prompt_ids[:start]]
+        if start < len(prompt_ids) - 1:
+            suf = prompt_ids[start:-1]
+            rt.forward_step(torch.tensor([suf], dtype=torch.long), cache)
+            cache_ids.extend(int(t) for t in suf)
+        if pc is not None and not pc.has(cache_ids):
+            pc.save(cache_ids, cache)  # snapshot prompt[:-1] (pending is not committed)
         pending = int(prompt_ids[-1])
         emitted = rounds = passes = 0
         stats["tpf"] = None
@@ -343,7 +371,9 @@ class ChatEngine:
                 vh, state = ss.verify_forward(rt, cache, inp, width=width)
                 vlog = rt.logits(vh).float()[0]
                 a, seq = ss.accept_verify(vlog, d_ids, q, greedy=True)
-                ss.commit_verify(cache, state, 1 + a)
+                committed = [pending] + [int(t) for t in seq[:a]]
+                ss.commit_verify(cache, state, len(committed))
+                cache_ids.extend(committed)
                 rounds += 1
                 passes += 2
                 emitted += len(seq)
@@ -356,6 +386,8 @@ class ChatEngine:
             stats["tpf"] = (emitted / passes) if passes else None
             stats["rounds"] = rounds
             stats["passes"] = passes
+            stats["cache"] = cache
+            stats["cache_ids"] = cache_ids
 
     # ---- chat stream --------------------------------------------------
     def stream_chat(self, messages: Sequence[Dict[str, Any]], *,
@@ -385,14 +417,25 @@ class ChatEngine:
         gen.manual_seed(int(seed) if seed is not None else
                         (int.from_bytes(os.urandom(4), "little") & 0x7FFFFFFF))
         streamer = TextStreamer(self.tok, thinking=enable_thinking, stop_strings=stops)
-        stats: Dict[str, Any] = {"tpf": None}
+        pc = self.prefix_cache
+        restored: Optional[TrackedCache] = None
+        reused = 0
+        if pc is not None and pc.enabled:
+            entry = pc.find(prompt_ids)
+            if entry is not None:
+                restored = pc.restore(entry)
+                reused = len(entry["tokens"])
+        stats: Dict[str, Any] = {"tpf": None, "reused": reused}
         if eng == "selfspec":
-            tok_iter = self._selfspec_tokens(prompt_ids, max_tokens, wh, abort, stats)
+            tok_iter = self._selfspec_tokens(prompt_ids, max_tokens, wh, abort, stats,
+                                             cache=restored, start=reused, pc=pc)
         else:
             tok_iter = self._ar_tokens(prompt_ids, max_tokens, float(temperature),
-                                       int(top_k or 0), float(top_p), gen, abort)
+                                       int(top_k or 0), float(top_p), gen, abort,
+                                       cache=restored, start=reused, stats=stats, pc=pc)
         produced = 0
         finish_reason: Optional[str] = None
+        failed = False
         try:
             for tid in tok_iter:
                 if abort is not None and abort.is_set():
@@ -411,10 +454,22 @@ class ChatEngine:
                 if produced >= max_tokens:
                     finish_reason = "length"
                     break
+        except BaseException:
+            failed = True
+            raise
         finally:
             close = getattr(tok_iter, "close", None)
             if close is not None:
                 close()
+            if (not failed and pc is not None and pc.enabled
+                    and stats.get("cache") is not None
+                    and stats.get("cache_ids") is not None):
+                try:
+                    cache_ids = stats["cache_ids"]
+                    if len(cache_ids) == int(stats["cache"].seen) and not pc.has(cache_ids):
+                        pc.save(cache_ids, stats["cache"])
+                except Exception as exc:  # noqa: BLE001
+                    sys.stderr.write(f"[prefix_cache] save failed: {exc}\n")
         if finish_reason is None:
             finish_reason = "length" if produced >= max_tokens else "stop"
         yield {
@@ -424,6 +479,7 @@ class ChatEngine:
             "completion_tokens": produced,
             "tpf": stats.get("tpf"),
             "engine": eng,
+            "cached_tokens": reused,
         }
 
 
@@ -548,9 +604,11 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/v1/status":
             rt = engine.rt
             snap = rt.stats.snapshot() if hasattr(rt, "stats") else {}
+            pc = getattr(engine, "prefix_cache", None)
             return self._send_json({
                 "model": engine.model_name, "engine": engine.engine,
                 "width": engine.width, "thinking_default": engine.default_thinking,
+                "prefix_cache": pc.info() if pc is not None else None,
                 "stats": snap})
         return self._error(404, f"no route for GET {path}", "not_found_error")
 
@@ -611,7 +669,7 @@ class _Handler(BaseHTTPRequestHandler):
                 elif ev["type"] == "finish":
                     finish = ev
         finish = finish or {"reason": "stop", "prompt_tokens": 0, "completion_tokens": 0,
-                            "tpf": None, "engine": engine.engine}
+                            "tpf": None, "engine": engine.engine, "cached_tokens": 0}
         msg: Dict[str, Any] = {"role": "assistant", "content": "".join(content)}
         if reasoning:
             msg["reasoning_content"] = "".join(reasoning)
@@ -619,6 +677,7 @@ class _Handler(BaseHTTPRequestHandler):
             "prompt_tokens": int(finish["prompt_tokens"]),
             "completion_tokens": int(finish["completion_tokens"]),
             "total_tokens": int(finish["prompt_tokens"]) + int(finish["completion_tokens"]),
+            "prompt_tokens_details": {"cached_tokens": int(finish.get("cached_tokens") or 0)},
         }
         if finish.get("tpf") is not None:
             usage["tpf"] = round(float(finish["tpf"]), 3)
@@ -680,11 +739,13 @@ class _Handler(BaseHTTPRequestHandler):
             finally:
                 if finish is None:
                     finish = {"reason": "stop", "prompt_tokens": 0, "completion_tokens": 0,
-                              "tpf": None}
+                              "tpf": None, "cached_tokens": 0}
                 usage = {
                     "prompt_tokens": int(finish["prompt_tokens"]),
                     "completion_tokens": int(finish["completion_tokens"]),
                     "total_tokens": int(finish["prompt_tokens"]) + int(finish["completion_tokens"]),
+                    "prompt_tokens_details": {
+                        "cached_tokens": int(finish.get("cached_tokens") or 0)},
                 }
                 if finish.get("tpf") is not None:
                     usage["tpf"] = round(float(finish["tpf"]), 3)
@@ -766,19 +827,32 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     ap.add_argument("--max-tokens", type=int, default=512,
                     help="default max_tokens when the request omits it")
     ap.add_argument("--no-prebuild", action="store_true")
+    ap.add_argument("--no-prefix-cache", action="store_true",
+                    help="disable M8 prefix state cache (full prefill every request)")
+    ap.add_argument("--prefix-entries", type=int, default=4,
+                    help="max cached prefix snapshots (LRU)")
+    ap.add_argument("--prefix-min", type=int, default=32,
+                    help="min token prefix length to cache/reuse")
+    ap.add_argument("--prefix-max-mb", type=int, default=1200,
+                    help="memory budget for cached snapshots (MB)")
     ap.add_argument("--quiet", action="store_true")
     args = ap.parse_args(argv)
 
     rt = build_runtime(args.layers, args.per_layer, args.q4, args.shard, args.meta,
                        prebuild_graphs=not args.no_prebuild)
+    pc = PrefixCache(max_entries=args.prefix_entries, min_prefix=args.prefix_min,
+                     max_bytes=int(args.prefix_max_mb) * 1_000_000,
+                     enabled=not args.no_prefix_cache)
     engine = ChatEngine(rt, meta_dir=args.meta, model_name=args.model, engine=args.engine,
-                        width=args.width, default_thinking=(args.thinking == "on"))
+                        width=args.width, default_thinking=(args.thinking == "on"),
+                        prefix_cache=pc)
     srv = make_server(engine, args.host, args.port, quiet=args.quiet, gen_defaults={
         "max_tokens": args.max_tokens, "temperature": args.temperature,
         "top_p": args.top_p, "top_k": args.top_k})
     url = f"http://{args.host}:{args.port}"
     sys.stderr.write(
-        f"[serve] ready: {url}/v1  model={args.model} engine={args.engine} thinking={args.thinking}\n")
+        f"[serve] ready: {url}/v1  model={args.model} engine={args.engine} "
+        f"thinking={args.thinking} prefix_cache={pc.enabled}\n")
     sys.stderr.flush()
     try:
         srv.serve_forever(poll_interval=0.25)
