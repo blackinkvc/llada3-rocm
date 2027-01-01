@@ -17,6 +17,7 @@
 | M4 | W4 g32 流式量化 + 反量化 GEMM | 🟡 40 层 W4 g32 全部量化完成（`C:\LLaDA3-ROCm\q4`，64GB）；`stream_model(q4_dir=)` 已接；单测 `tests/test_quant.py` 过 → 待全量 W4 对比 |
 | M5 | 专家 arena + LRU + 盘后端 分层缓存 | ✅ 非专家 5.63GB 常驻 GPU + **packed W4 专家 arena（208 槽/层，27.6GB，3.3MB/槽）+ 融合 Triton 反量化 GEMV + 每层 CUDA Graph** + expert-major prefill + decode 批量 pinned 读。42 层 504-token prefill **13.5s**；504+128 验收：TTFT **13.47s**、**5.79 tok/s**（avg 172.6ms）、hit **92.7%**、**0.078 GB/token**、GPU 35.48GB、主机 5.07GB（DoD 全 PASS）；短 prompt 200 token **5.43 tok/s**；W4 vs 官方 BF16 top-1 一致 92%（12 位置），M5g 融合路径 vs eager 42 层 token 一致、KL ≤1.7e-3 → [docs/M5_NOTES.md](docs/M5_NOTES.md) · [docs/M5_REPORT.md](docs/M5_REPORT.md) |
 | M6（可选） | Self-Spec（BD 起草 + TVCE 校正头） | ✅ 自研 BD 起草（KDA 块内双向 conv + 正/反向扫描、MLA 块内双向注意力）+ 因果验证快照 + 贪心/采样拒绝采样；42 层稳态 **5.83 tok/s**（width 8，tpf **2.12**，hit 93.3%，峰值 36.4GB），贪心输出与 AR **48/48 token 完全一致**；TVCE/SOLDIFF 校正头未做 → [docs/M6_REPORT.md](docs/M6_REPORT.md) |
+| M7（可选） | 视觉塔 / OpenAI 兼容接口 | 🟡 **OpenAI 兼容 HTTP 服务 ✅**（纯标准库 `server.py`：`/v1/chat/completions` SSE 流式 / `reasoning_content` thinking 拆分 / stop / top_k/top_p / 可选 M6 self-spec 引擎，13 项单测）；**视觉塔未做**（图像 400）→ [docs/M7_REPORT.md](docs/M7_REPORT.md) |
 
 完整计划与验收标准见 **[docs/PLAN.md](docs/PLAN.md)**（v0.2，含 64GB 内存预算、易错点 checklist、风险表）。
 

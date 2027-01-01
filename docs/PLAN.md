@@ -261,6 +261,12 @@ E:\LLaDA3-ROCm\                 # 项目根（不进 git）
 - **状态（2027-01-01）✅**：完成 BD 起草（BiKDA 块内双向 conv + 正反扫描、MLA 块内双向）+ 因果验证与状态快照提交 + 贪心/采样拒绝采样；**未做** TVCE/SOLDIFF 校正头（贪心 48/48 与 AR 一致、采样拒绝采样单测精确还原目标分布，已满足验收）。42 层 width=8 稳态 **5.83 tok/s**、tpf **2.12**、hit 93.3%、峰值 36.4GB → `docs/M6_REPORT.md`
 
 ### M7（可选）视觉塔 / OpenAI 兼容接口
+- **状态（2027-01-01）🟡 接口部分 ✅**：`src/llada3_rocm/server.py` + `probe/m7_serve.py` 实现 OpenAI 兼容服务
+  （`/v1/models`、`/v1/chat/completions` 普通/SSE 流式、`reasoning_content` thinking 拆分、stop、top_k/top_p、
+  可选 self-spec 引擎；`tests/test_m7_server.py` 13 passed）。42 层实测：启动 ~20s；贪心 "capital of France"→`Paris`
+  （冷 6.3s / 暖 1.33s）；thinking 正确分离 reasoning/content；self-spec 暖态 3.9 tok/s tpf 2.5。
+  注：近并列（top-2 gap≈0）时 self-spec 贪心可能与 AR 分叉（数值噪声，非 bug）。**视觉塔未做**（图像输入 400）
+  → `docs/M7_REPORT.md`
 
 ---
 

@@ -200,3 +200,13 @@ that requires basic geographical knowledge. The correct answer is Paris.\n
 - 42 层实测（width 8，warm）：**5.83 tok/s**、tpf **2.12**、mean_a 3.25、hit 93.3%、峰值 36.39GB；
   贪心输出与 AR **48/48 token 一致**；回归 `tests/test_m6_selfspec.py` + `tests/test_m5_resident.py` +
   `tests/test_quant.py` = 16 passed。
+
+## 12. M7 OpenAI 兼容接口（详见 `docs/M7_REPORT.md`）
+
+- 新增 `src/llada3_rocm/server.py`（纯标准库 `ThreadingHTTPServer`）：`ChatEngine`（chat_template jinja 渲染 → tokenize →
+  AR 或 M6 贪心 self-spec token 流 → `reasoning_content`/`content` 增量、stop 截断、top_k/top_p/temperature 采样）+
+  HTTP 层（`/v1/models`、`/health`、`/v1/status`、`/v1/chat/completions` 普通 / SSE chunked 流式、`stream_options.include_usage`）。
+- 入口 `probe/m7_serve.py`；测试 `tests/test_m7_server.py`（13 项，假引擎覆盖 HTTP 契约）。
+- 42 层实测：启动 ~20s；贪心 "capital of France"→`Paris`（冷 6.3s / 暖 1.33s，流式=非流式）；thinking 正确拆分；
+  stop 截断正常；self-spec 暖态 3.9 tok/s / tpf 2.5（同题 AR 3.6）。回归 29 passed。
+- 注意：少样本近并列（top-2 logits 在 bf16 下相等）时 self-spec 贪心可能与 AR 分叉（数值噪声）；默认引擎 AR。
