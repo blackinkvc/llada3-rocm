@@ -258,6 +258,7 @@ E:\LLaDA3-ROCm\                 # 项目根（不进 git）
 ### M6（可选）Self-Spec（2–4 周）
 - 从 SGLang fork 搬 BD 起草（BiKDA 块内双向）、拒绝采样、TVCE、SOLDIFF
 - **验收**：tpf ≥2.0；与 AR 分布一致
+- **状态（2027-01-01）✅**：完成 BD 起草（BiKDA 块内双向 conv + 正反扫描、MLA 块内双向）+ 因果验证与状态快照提交 + 贪心/采样拒绝采样；**未做** TVCE/SOLDIFF 校正头（贪心 48/48 与 AR 一致、采样拒绝采样单测精确还原目标分布，已满足验收）。42 层 width=8 稳态 **5.83 tok/s**、tpf **2.12**、hit 93.3%、峰值 36.4GB → `docs/M6_REPORT.md`
 
 ### M7（可选）视觉塔 / OpenAI 兼容接口
 

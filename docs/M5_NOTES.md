@@ -189,3 +189,14 @@ that requires basic geographical knowledge. The correct answer is Paris.\n
   gate/topk 与小 kernel 的 Python 调度、attention/KDA（35 层 KDA + 7 层 MLA）~40–50ms、
   lm_head/采样前处理 ~13ms。可继续：把 gate/topk 纳入 graph 或融合、miss 读预取与计算重叠、
   以及计划中的 **M6 Self-Spec 投机解码**（目标 tpf ≥ 2.0）。
+
+## 11. M6 Self-Spec（后续阶段，详见 `docs/M6_REPORT.md`）
+
+- 在 M5g 之上新增 `selfspec.py`：BD 双向预览（KDA 块内双向 conv + 正/反扫描；MLA 块内双向）+ 因果验证
+  （逐位置 KDA 状态/conv 快照 + MLA 块内 KV）+ 贪心/采样拒绝采样 + `commit_verify`。
+- `stream_model.py` 新增加速路径 `_spec_moe_layer`（仅 `_spec_pass=True` 的投机 pass）：路由后立即异步读
+  miss，命中对先用 3 次 `gpu_w4_gemv` 计算与盘读重叠；`_prefill_moe_layer` 加 `prune` 参数（`_capped_moe`
+  用 `prune=False` 避免清空共享 arena）。普通 prefill/AR 仍走 M5 位一致路径。
+- 42 层实测（width 8，warm）：**5.83 tok/s**、tpf **2.12**、mean_a 3.25、hit 93.3%、峰值 36.39GB；
+  贪心输出与 AR **48/48 token 一致**；回归 `tests/test_m6_selfspec.py` + `tests/test_m5_resident.py` +
+  `tests/test_quant.py` = 16 passed。

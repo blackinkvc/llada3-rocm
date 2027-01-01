@@ -243,6 +243,14 @@ def _stream_moe_forward(self, hidden_states):
     li = self._m3_layer_idx
     rt = pool.rt
     n_tok, k = topk_idx.shape
+    if (n_tok > 1 and getattr(rt, "spec_fused_moe", False)
+            and getattr(rt, "_spec_pass", False)
+            and rt.arena is not None and rt.q4_dir is not None
+            and n_tok <= int(getattr(rt, "spec_max_tokens", 32))):
+        y = rt._spec_moe_layer(self, hidden_states, topk_idx, topk_weight)
+        if self.config.num_shared_experts is not None:
+            y = y + self.shared_experts(identity)
+        return y, (router_logits.view(bsz, seq_len, -1), topk_idx.view(bsz, seq_len, -1))
     if n_tok > 1 and rt.prefill_expert_major and rt.q4_dir is not None:
         y = rt._prefill_moe_layer(self, hidden_states, topk_idx, topk_weight)
         if self.config.num_shared_experts is not None:
@@ -649,6 +657,12 @@ class StreamingLLaDA3:
         self._dec_pinned: Optional[torch.Tensor] = None
         self._dec_staging: Optional[torch.Tensor] = None
         self._dec_splits = 2
+        # M6: fused multi-token MoE (3 Triton GEMVs / layer) for small blocks
+        self.spec_fused_moe = True
+        self.spec_max_tokens = 32
+        self._spec_pass = False
+        self._spec_pinned: Optional[torch.Tensor] = None
+        self._spec_bufs: Dict[str, object] = {}
         # M5f: captured CUDA graph for the 8-expert packed MLP block
         # M5g: fused W4 dequant-GEMV kernels inside the per-layer graphs
         self.use_expert_graph = True
@@ -851,6 +865,158 @@ class StreamingLLaDA3:
         self.stats.expert_reads += n
         self.stats.expert_bytes += n * eb
 
+    def _spec_load_finish(self, layer_idx: int, experts: List[int], futs, protect) -> List[int]:
+        """Wait for pinned reads, move each record into an arena slot; return slots."""
+        for f in futs:
+            f.result()
+        eb = self.q4_eb
+        n = len(experts)
+        pinned = self._spec_pinned
+        slots = self.arena.slot_view(layer_idx)
+        out = []
+        for j, e in enumerate(experts):
+            slot = self.arena.alloc(layer_idx, e, protect=protect)
+            slots[slot].copy_(pinned[j * eb:(j + 1) * eb], non_blocking=True)
+            out.append(slot)
+        self.stats.reads += n
+        self.stats.bytes_read += n * eb
+        self.stats.expert_reads += n
+        self.stats.expert_bytes += n * eb
+        return out
+
+    def _spec_submit_misses(self, layer_idx: int, experts: List[int]):
+        """Start parallel pinned reads for a multi-token spec block (M6)."""
+        eb = self.q4_eb
+        n = len(experts)
+        if self._spec_pinned is None or self._spec_pinned.numel() < n * eb:
+            cap = max(n, 128)
+            self._spec_pinned = torch.empty(cap * eb, dtype=torch.uint8, pin_memory=True)
+        if self._q4_reader is None:
+            self._q4_reader = _Q4Reader(8)
+        path = _quant.q4_layer_path(self.q4_dir, layer_idx)
+        return self._q4_reader.submit(path, experts, eb, self._spec_pinned)
+
+    def _spec_moe_layer(self, mlp, hidden_states: torch.Tensor,
+                        topk_idx: torch.Tensor, topk_weight: torch.Tensor) -> torch.Tensor:
+        """Fused MoE for small multi-token blocks (M6 spec verify / preview draft).
+
+        Same math as ``_prefill_moe_layer`` but the per-expert Python loop is
+        replaced by 3 Triton dequant-GEMV launches per layer over all
+        (token, k) pairs, reading packed weights straight from arena slots; the
+        disk reads for missing experts start immediately after routing so they
+        overlap the hit-pair GEMV.
+        """
+        arena = self.arena
+        li = mlp._m3_layer_idx
+        prof = self.__dict__.get("moe_prof")
+        _t0 = time.perf_counter()
+        bsz, n_tok, h = hidden_states.shape
+        k = topk_idx.shape[1]
+        dev = hidden_states.device
+        flat = hidden_states.reshape(-1, h)
+        idx_np = topk_idx.cpu().numpy().astype(np.int64)
+        _t1 = time.perf_counter()
+        flat_e = idx_np.reshape(-1)
+        uniq = np.unique(flat_e)
+        uniq_set = set(int(e) for e in uniq)
+        hit_e, miss_e = [], []
+        for e in uniq.tolist():
+            if arena.is_loaded(li, e):
+                hit_e.append(e)
+            else:
+                miss_e.append(e)
+        futs = self._spec_submit_misses(li, miss_e) if miss_e else None
+        slot_of = {}
+        for e in hit_e:
+            slot_of[e] = arena.lookup(li, e)
+            arena.touch(li, e)
+        eb = self.q4_eb
+        g = self.q4_group
+        sv = arena.slot_view(li)
+        sf = sv.view(torch.float16)
+        mo = {name.split(".")[0]: (poff, soff, rows, cols)
+              for (name, poff, pbytes, soff, sbytes, rows, cols) in self._q4_mats}
+        ip = mo["up_proj"][2]
+        lim = mlp.expert_swiglu_limit
+        outs_all = torch.empty((n_tok * k, h), dtype=torch.bfloat16, device=dev)
+        sb = self._spec_bufs
+        maxp = int(max(self.spec_max_tokens, 32) * k)
+        if "toks_c" not in sb:
+            for ph in ("h", "m"):
+                sb[f"toks_c_{ph}"] = torch.empty(maxp, dtype=torch.long, pin_memory=True)
+                sb[f"slots_c_{ph}"] = torch.empty(maxp, dtype=torch.long, pin_memory=True)
+                sb[f"pidx_c_{ph}"] = torch.empty(maxp, dtype=torch.long, pin_memory=True)
+                sb[f"toks_g_{ph}"] = torch.empty(maxp, dtype=torch.long, device=dev)
+                sb[f"slots_g_{ph}"] = torch.empty(maxp, dtype=torch.long, device=dev)
+                sb[f"pidx_g_{ph}"] = torch.empty(maxp, dtype=torch.long, device=dev)
+            sb["toks_c"] = True
+            sb["wbufs"] = {}
+
+        def run_pairs(pair_idx_np: np.ndarray, slot_list: List[int], ph: str):
+            n = int(pair_idx_np.size)
+            if n == 0:
+                return
+            tc, sc, pc = sb[f"toks_c_{ph}"], sb[f"slots_c_{ph}"], sb[f"pidx_c_{ph}"]
+            tg, sg, pg = sb[f"toks_g_{ph}"], sb[f"slots_g_{ph}"], sb[f"pidx_g_{ph}"]
+            tc[:n].copy_(torch.from_numpy((pair_idx_np // k).astype(np.int64)))
+            sc[:n].copy_(torch.from_numpy(np.asarray(slot_list, dtype=np.int64)))
+            pc[:n].copy_(torch.from_numpy(pair_idx_np.astype(np.int64)))
+            tg[:n].copy_(tc[:n], non_blocking=True)
+            sg[:n].copy_(sc[:n], non_blocking=True)
+            pg[:n].copy_(pc[:n], non_blocking=True)
+            wb = sb["wbufs"].get(n)
+            if wb is None:
+                wb = (torch.empty((n, h), dtype=torch.bfloat16, device=dev),
+                      torch.empty((n, ip), dtype=torch.bfloat16, device=dev),
+                      torch.empty((n, ip), dtype=torch.bfloat16, device=dev),
+                      torch.empty((n, h), dtype=torch.bfloat16, device=dev))
+                sb["wbufs"][n] = wb
+            xp, gb, ub, db = wb
+            torch.index_select(flat, 0, tg[:n], out=xp)
+            _quant.gpu_w4_gemv(xp, sv, sf, sg[:n], gb, rows=ip, k=h, group=g, eb=eb,
+                               poff=mo["gate_proj"][0], soff=mo["gate_proj"][1], shared_x=False)
+            _quant.gpu_w4_gemv(xp, sv, sf, sg[:n], ub, rows=ip, k=h, group=g, eb=eb,
+                               poff=mo["up_proj"][0], soff=mo["up_proj"][1], shared_x=False)
+            gate = F.silu(gb)
+            up = ub
+            if lim is not None:
+                gate = gate.clamp(max=lim)
+                up = up.clamp(min=-lim, max=lim)
+            act = (gate * up).contiguous()
+            _quant.gpu_w4_gemv(act, sv, sf, sg[:n], db, rows=h, k=ip, group=g, eb=eb,
+                               poff=mo["down_proj"][0], soff=mo["down_proj"][1], shared_x=False)
+            outs_all.index_copy_(0, pg[:n], db)
+
+        # hit pairs first (overlaps the in-flight disk reads)
+        hmask = np.zeros(flat_e.size, dtype=bool)
+        if hit_e:
+            hmask = np.isin(flat_e, np.fromiter(slot_of.keys(), dtype=np.int64))
+        _t2 = time.perf_counter()
+        if hmask.any():
+            hidx = np.flatnonzero(hmask)
+            run_pairs(hidx, [slot_of[int(flat_e[p])] for p in hidx], "h")
+        _t3 = time.perf_counter()
+        if miss_e:
+            mslots = self._spec_load_finish(li, miss_e, futs, protect=uniq_set)
+            for e, s in zip(miss_e, mslots):
+                slot_of[e] = s
+            _t4 = time.perf_counter()
+            midx = np.flatnonzero(~hmask)
+            run_pairs(midx, [slot_of[int(flat_e[p])] for p in midx], "m")
+            _t5 = time.perf_counter()
+        else:
+            _t4 = _t5 = _t3
+        y = (outs_all.view(n_tok, k, h).float().mul_(topk_weight.unsqueeze(-1))
+             .sum(dim=1).to(torch.bfloat16))
+        _t6 = time.perf_counter()
+        if prof is not None:
+            for _k, _v in zip(("d2h", "submit", "hit", "wait", "miss", "tail"),
+                              (_t1 - _t0, _t2 - _t1, _t3 - _t2, _t4 - _t3, _t5 - _t4, _t6 - _t5)):
+                prof[_k] = prof.get(_k, 0.0) + _v
+            prof["nh"] = prof.get("nh", 0) + (int(hmask.sum()))
+            prof["nm"] = prof.get("nm", 0) + len(miss_e)
+        return y.view(bsz, n_tok, h)
+
     # ---- captured expert graph (M5f) ------------------------------------
     def _build_expert_graph_torch(self, lim):
         """Capture ``k`` packed experts (unpack -> inline MLP) into a CUDA graph.
@@ -1034,7 +1200,8 @@ class StreamingLLaDA3:
         return outs
 
     # ---- expert-major prefill (M5b) -------------------------------------
-    def _prefill_moe_layer(self, mlp, hidden_states, topk_idx, topk_weight):
+    def _prefill_moe_layer(self, mlp, hidden_states, topk_idx, topk_weight,
+                           prune: bool = True):
         """Expert-major prefill MoE for one layer.
 
         Groups the ``n_tok * k`` (token, expert) pairs by expert and sweeps the
@@ -1055,6 +1222,10 @@ class StreamingLLaDA3:
         """
         pool = mlp._m3_pool
         li = mlp._m3_layer_idx
+        rt = self
+        prof = self.__dict__.get("moe_prof")
+        _t = [0.0, 0.0, 0.0, 0.0]  # prep, hit, miss, tail
+        _p0 = time.perf_counter() if prof is not None else 0.0
         bsz, n_tok, h = hidden_states.shape
         k = topk_idx.shape[1]
         n_pairs = n_tok * k
@@ -1123,6 +1294,9 @@ class StreamingLLaDA3:
             else:
                 mod = experts_mod[e]
                 run(e, mod.gate_proj.weight, mod.up_proj.weight, mod.down_proj.weight)
+        if prof is not None:
+            _p1 = time.perf_counter()
+            _t[0] = _p1 - _p0
 
         if miss_e:
             eb = self.q4_eb
@@ -1190,10 +1364,21 @@ class StreamingLLaDA3:
                         self.stats.expert_misses += 1
                         self.stats.per_layer_experts.setdefault(li, set()).add(e)
 
-        pool.commit_prefill(li, desired_order)
+        if prof is not None:
+            _p2 = time.perf_counter()
+            _t[2] = _p2 - _p1
+        if prune:
+            pool.commit_prefill(li, desired_order)
         new_x = outs_sorted.index_select(0, inv_gpu).view(n_tok, k, h)
         y = (new_x.type(topk_weight.dtype).mul_(topk_weight.unsqueeze(-1)).sum(dim=1)
              .type(new_x.dtype))
+        if prof is not None:
+            _p3 = time.perf_counter()
+            _t[3] = _p3 - _p2
+            for _k, _v in zip(("prep", "hit", "miss", "tail"), _t):
+                prof[_k] = prof.get(_k, 0.0) + _v
+            prof["n_hit"] = prof.get("n_hit", 0) + len(hit_list)
+            prof["n_miss"] = prof.get("n_miss", 0) + len(miss_e)
         return y.view(bsz, n_tok, h)
 
     # ---- per-layer streaming -------------------------------------------
