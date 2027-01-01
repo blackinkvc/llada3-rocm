@@ -38,7 +38,11 @@ def _logits_equal(a_list, b_list):
 
 
 @pytest.mark.skipif(not _have_q4(2), reason="q4 layer 2 not quantized / no GPU")
-def test_resident_q4_matches_streaming_q4():
+def test_resident_q4_matches_streaming_q4(monkeypatch):
+    # M19: resident layers quantise the KDA projections to int8 (KDA W8);
+    # the streaming runtime cannot (weights are materialised per forward).
+    # This test is about cache policy only -> pin the same bf16 projections.
+    monkeypatch.setenv("LLADA3_NO_KDA_W8", "1")
     from llada3_rocm.stream_model import StreamingLLaDA3, greedy_generate
 
     # streaming: reload non-experts every forward, global LRU of 16 experts
@@ -170,4 +174,11 @@ def test_triton_unpack_matches_reference():
     ref = unpack_matrix(packed, scales, 32, dtype=torch.bfloat16)
     out = gpu_unpack_g32(packed.cuda(), scales.cuda())
     assert out.shape == ref.shape and out.dtype == torch.bfloat16
+    assert torch.equal(out.cpu(), ref)
+    # M19 asym format: decoded as (q - zp) * scale
+    from llada3_rocm.quant import pack_matrix_asym, unpack_matrix_asym
+
+    packed, scales, zp = pack_matrix_asym(w)
+    ref = unpack_matrix_asym(packed, scales, zp, 32, dtype=torch.bfloat16)
+    out = gpu_unpack_g32(packed.cuda(), scales.cuda(), zp=zp.cuda())
     assert torch.equal(out.cpu(), ref)

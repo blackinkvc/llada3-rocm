@@ -54,7 +54,8 @@ def main():
                                       ROWS=rows, K=cols, GROUP=group, EB=eb,
                                       POFF=int(m["packed_off"]), SOFF=int(m["scales_off"]),
                                       SHARED_X=True, X_STRIDE=0,
-                                      BLOCK_K=bk, num_warps=nw)
+                                      BLOCK_K=bk, ZOFF=int(m.get("zmin_off", 0)),
+                                      ZPB=int(m.get("zmin_bytes", 0) // rows), num_warps=nw)
                 us = min(timeit(fn) for _ in range(3))
                 print(f"  block_k={bk:4d} warps={nw}: {us:7.1f} us  ({8*rows*cols / (us * 1e-6) / 1e9:.1f} Gelem/s)")
 

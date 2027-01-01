@@ -114,6 +114,35 @@ def test_text_streamer_full_accepts_all():
     assert st.done_reason is None
 
 
+class _ByteTok:
+    """Fake byte-level BPE tokenizer: each id is one raw UTF-8 byte.
+
+    Mirrors the real tokenizer's incremental behaviour: decoding a prefix that
+    splits a multi-byte character yields a trailing U+FFFD until the next byte
+    token completes the sequence.
+    """
+
+    def decode(self, ids, skip_special_tokens=True):
+        return bytes(ids).decode("utf-8", errors="replace")
+
+
+def test_text_streamer_holds_back_split_utf8_char():
+    tok = _ByteTok()
+    text = "螯₈⁺₂ ok"
+    deltas = []
+    st = S.TextStreamer(tok, thinking=False)
+    for b in text.encode("utf-8"):
+        out = st.push(b)
+        for d in out:
+            assert "\ufffd" not in d["content"]
+            deltas.extend(d["content"])
+    got = "".join(deltas)
+    assert got == text
+    assert "\ufffd" not in st.text
+    assert S.stable_decode(tok, [0xE8, 0x9E]) == ""  # 2 of 3 bytes of 螯
+    assert S.stable_decode(tok, [0xE8, 0x9E, 0xAF]) == "螯"
+
+
 # --------------------------------------------------------------------------
 # chat template
 # --------------------------------------------------------------------------

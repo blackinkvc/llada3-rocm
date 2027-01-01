@@ -12,8 +12,10 @@ from llada3_rocm.quant import (  # noqa: E402
     dequant_expert_from_record,
     make_layout,
     pack_matrix,
+    pack_matrix_asym,
     quantize_expert,
     unpack_matrix,
+    unpack_matrix_asym,
 )
 from llada3_rocm.weights import ShardedWeights  # noqa: E402
 
@@ -46,6 +48,31 @@ def test_pack_zeros_and_negatives():
     w = torch.tensor([[-7.0, -1.0, 0.0, 7.0] * 8])
     p, s = pack_matrix(w)
     assert s[0, 0].item() == 1.0 and torch.allclose(unpack_matrix(p, s), w)
+
+
+def test_asym_pack_roundtrip_and_gain():
+    """M19 asymmetric W4 g32: same bytes + 4-bit zero point, better error."""
+    torch.manual_seed(0)
+    w = torch.randn(64, 256, dtype=torch.float32) * 0.05 + 0.004  # slight mean shift
+    p, s, z = pack_matrix_asym(w)
+    assert p.dtype == torch.uint8 and p.shape == (64, 128)
+    assert s.dtype == torch.float16 and s.shape == (64, 8)
+    assert z.dtype == torch.uint8 and z.shape == (64, 4)
+    d = unpack_matrix_asym(p, s, z)
+    rel_asym = ((d - w).norm() / w.norm()).item()
+    ps, ss = pack_matrix(w)
+    ds = unpack_matrix(ps, ss)
+    rel_sym = ((ds - w).norm() / w.norm()).item()
+    assert rel_asym < rel_sym, (rel_asym, rel_sym)
+    # zeros stay exactly zero
+    p0, s0, z0 = pack_matrix_asym(torch.zeros(4, 64))
+    assert torch.equal(unpack_matrix_asym(p0, s0, z0), torch.zeros(4, 64))
+    # layout: +zp block per matrix
+    lay = make_layout(fmt="w4g32_asym")
+    assert lay["format"] == "w4g32_asym"
+    assert lay["matrices"][0]["zmin_bytes"] == 768 * 40
+    assert lay["matrices"][2]["zmin_bytes"] == 2560 * 12
+    assert lay["expert_bytes"] == 3_409_920
 
 
 def test_real_expert_quantize_error():

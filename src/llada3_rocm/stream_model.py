@@ -609,6 +609,49 @@ class PackedExpertArena:
         raise RuntimeError("packed arena: experts are loaded through the packed paths")
 
 
+class _W8Linear(nn.Module):
+    """M19: row-wise int8 weight for single-token decode, bf16 fallback otherwise.
+
+    Replaces an ``nn.Linear`` inside the KDA attention so the six big
+    projections (q/k/v/f/g/o) inside the 35 per-layer decode graphs read half
+    the bytes: on this APU a cold bf16 ``F.linear`` at M=1 costs 125-144 us per
+    4096x2560 / 2560x4096 matrix (146-168 GB/s) while the row-per-program int8
+    GEMV takes 44-58 us (182-237 GB/s).  Only the int8 weight + per-row fp32
+    scale are kept (frees ~2.2 GB of resident GPU memory); prefill and
+    multi-token steps (prefill, self-spec blocks, vision) dequantise on the
+    fly and use the regular bf16 linear.
+    """
+
+    def __init__(self, wq: torch.Tensor, scale: torch.Tensor, *,
+                 block_k: int, num_warps: int):
+        super().__init__()
+        self.out_features = int(wq.shape[0])
+        self.in_features = int(wq.shape[1])
+        self.register_buffer("w8", wq)
+        self.register_buffer("scale", scale)
+        self.block_k = int(block_k)
+        self.num_warps = int(num_warps)
+
+    @property
+    def weight(self) -> torch.Tensor:
+        return self.w8
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        k = self.in_features
+        rows = self.out_features
+        if (x.is_cuda and x.dtype == torch.bfloat16
+                and x.shape[-1] == k and x.numel() == k):
+            xv = x.reshape(-1)
+            if not xv.is_contiguous():
+                xv = xv.contiguous()
+            y = _quant.gpu_w8_gemv_row(xv, self.w8, self.scale,
+                                       block_k=self.block_k,
+                                       num_warps=self.num_warps)
+            return y.view(*x.shape[:-1], rows)
+        w = (self.w8.float() * self.scale[:, None]).to(torch.bfloat16)
+        return F.linear(x, w, None)
+
+
 class StreamingLLaDA3:
     """Layer-streaming text-only AR runtime for LLaDA3.0-Air-Preview."""
 
@@ -645,10 +688,21 @@ class StreamingLLaDA3:
             L = self.q4_layout
             self.q4_eb = int(L["expert_bytes"])
             self.q4_group = int(L["group"])
+            # M19: "w4g32_asym" records carry a packed 4-bit zero-point block
+            # (zmin) after the scales; older "w4g32" records have none.
+            self.q4_asym = L.get("format") == "w4g32_asym"
             self._q4_mats = tuple(
                 (m["name"] + ".weight", m["packed_off"], m["packed_bytes"],
-                 m["scales_off"], m["scales_bytes"], m["rows"], m["cols"])
+                 m["scales_off"], m["scales_bytes"],
+                 m.get("zmin_off", 0), m.get("zmin_bytes", 0),
+                 m.get("rows"), m.get("cols"))
                 for m in L["matrices"]
+            )
+            # (name, poff, pbytes, soff, sbytes, zoff, zpb, rows, cols); zpb is
+            # the per-row byte length of the zero-point block (0 when sym).
+            self._q4_mats = tuple(
+                (n, po, pb, so, sb, zo, (zb // rows if zb else 0), rows, cols)
+                for (n, po, pb, so, sb, zo, zb, rows, cols) in self._q4_mats
             )
         self._missing_shards = set()
         if shard_names is not None:
@@ -799,6 +853,11 @@ class StreamingLLaDA3:
                 if hasattr(layer.mlp, "gate"):
                     g = layer.mlp.gate
                     g._parameters["weight"] = nn.Parameter(g.weight.detach().float(), requires_grad=False)
+            # M19: int8 rows for the KDA projections (before the decode graphs
+            # are captured so they record the int8 GEMV)
+            self.kda_w8_seconds = 0.0
+            self.kda_w8_modules = 0
+            self._install_kda_w8_projections()
             install_hooks = False
         if install_hooks is None:
             install_hooks = True
@@ -873,12 +932,7 @@ class StreamingLLaDA3:
         if len(rec) != eb:
             raise IOError(f"short read for layer {layer_idx} expert {e}")
         raw = torch.frombuffer(rec, dtype=torch.uint8).to(self.device)
-        g = self.q4_group
-        sd = {}
-        for name, poff, pbytes, soff, sbytes, rows, cols in self._q4_mats:
-            packed = raw[poff:poff + pbytes].view(rows, cols // 2)
-            scales = raw[soff:soff + sbytes].view(torch.float16).reshape(rows, cols // g)
-            sd[name] = _quant.gpu_unpack_g32(packed, scales, g)
+        sd = self._unpack_record_sd(raw)
         mod = self.layers[layer_idx].mlp.experts[e]
         res = mod.load_state_dict(sd, strict=False, assign=True)
         if res.missing_keys or res.unexpected_keys:
@@ -918,6 +972,17 @@ class StreamingLLaDA3:
                 specs.append((base + off, dst0 + off, min(step, eb - off)))
         return self._q4_reader.submit_ranges(path, specs, self._dec_pinned)
 
+    def _unpack_record_sd(self, raw: torch.Tensor) -> dict:
+        """Unpack one packed record (uint8[eb] on GPU) -> {name.weight: bf16}."""
+        g = self.q4_group
+        sd = {}
+        for name, poff, pbytes, soff, sbytes, zoff, zpb, rows, cols in self._q4_mats:
+            packed = raw[poff:poff + pbytes].view(rows, cols // 2)
+            scales = raw[soff:soff + sbytes].view(torch.float16).reshape(rows, cols // g)
+            zp = raw[zoff:zoff + zpb * rows].view(rows, zpb) if zpb else None
+            sd[name] = _quant.gpu_unpack_g32(packed, scales, g, zp=zp)
+        return sd
+
     def _decode_finish_misses(self, layer_idx: int, experts: List[int], futs) -> None:
         """Wait for the reads, block-copy pinned->GPU, GPU-unpack into the arena."""
         for f in futs:
@@ -926,15 +991,10 @@ class StreamingLLaDA3:
         n = len(experts)
         staging = self._dec_staging
         staging[:n * eb].copy_(self._dec_pinned[:n * eb], non_blocking=True)
-        g = self.q4_group
         experts_mod = self.layers[layer_idx].mlp.experts
         for j, e in enumerate(experts):
             raw = staging[j * eb:(j + 1) * eb]
-            sd = {}
-            for name, poff, pbytes, soff, sbytes, rows, cols in self._q4_mats:
-                packed = raw[poff:poff + pbytes].view(rows, cols // 2)
-                scales = raw[soff:soff + sbytes].view(torch.float16).reshape(rows, cols // g)
-                sd[name] = _quant.gpu_unpack_g32(packed, scales, g)
+            sd = self._unpack_record_sd(raw)
             mod = experts_mod[e]
             res = mod.load_state_dict(sd, strict=False, assign=True)
             if res.missing_keys or res.unexpected_keys:
@@ -952,7 +1012,7 @@ class StreamingLLaDA3:
         if self._prefill_scratch is None:
             self._prefill_scratch = [
                 torch.empty((rows, cols), dtype=torch.bfloat16, device=self.device)
-                for (_, _, _, _, _, rows, cols) in self._q4_mats
+                for (_, _, _, _, _, _, _, rows, cols) in self._q4_mats
             ]
         return self._prefill_scratch
 
@@ -960,10 +1020,11 @@ class StreamingLLaDA3:
         """Unpack one packed expert record (uint8[eb] on GPU) into the scratch."""
         g = self.q4_group
         out = self._ensure_packed_scratch()
-        for (name, poff, pbytes, soff, sbytes, rows, cols), out_t in zip(self._q4_mats, out):
+        for (name, poff, pbytes, soff, sbytes, zoff, zpb, rows, cols), out_t in zip(self._q4_mats, out):
             packed = raw[poff:poff + pbytes].view(rows, cols // 2)
             scales = raw[soff:soff + sbytes].view(torch.float16).reshape(rows, cols // g)
-            _quant.gpu_unpack_g32(packed, scales, g, out=out_t)
+            zp = raw[zoff:zoff + zpb * rows].view(rows, zpb) if zpb else None
+            _quant.gpu_unpack_g32(packed, scales, g, out=out_t, zp=zp)
         return out
 
     def _packed_expert_mlp(self, layer_idx: int, slot: int, flat: torch.Tensor, lim) -> torch.Tensor:
@@ -1061,8 +1122,8 @@ class StreamingLLaDA3:
         g = self.q4_group
         sv = arena.slot_view(li)
         sf = sv.view(torch.float16)
-        mo = {name.split(".")[0]: (poff, soff, rows, cols)
-              for (name, poff, pbytes, soff, sbytes, rows, cols) in self._q4_mats}
+        mo = {name.split(".")[0]: (poff, soff, rows, cols, zoff, zpb)
+              for (name, poff, pbytes, soff, sbytes, zoff, zpb, rows, cols) in self._q4_mats}
         ip = mo["up_proj"][2]
         lim = mlp.expert_swiglu_limit
         outs_all = torch.empty((n_tok * k, h), dtype=torch.bfloat16, device=dev)
@@ -1101,9 +1162,11 @@ class StreamingLLaDA3:
             xp, gb, ub, db = wb
             torch.index_select(flat, 0, tg[:n], out=xp)
             _quant.gpu_w4_gemv(xp, sv, sf, sg[:n], gb, rows=ip, k=h, group=g, eb=eb,
-                               poff=mo["gate_proj"][0], soff=mo["gate_proj"][1], shared_x=False)
+                               poff=mo["gate_proj"][0], soff=mo["gate_proj"][1],
+                               zoff=mo["gate_proj"][4], zpb=mo["gate_proj"][5], shared_x=False)
             _quant.gpu_w4_gemv(xp, sv, sf, sg[:n], ub, rows=ip, k=h, group=g, eb=eb,
-                               poff=mo["up_proj"][0], soff=mo["up_proj"][1], shared_x=False)
+                               poff=mo["up_proj"][0], soff=mo["up_proj"][1],
+                               zoff=mo["up_proj"][4], zpb=mo["up_proj"][5], shared_x=False)
             gate = F.silu(gb)
             up = ub
             if lim is not None:
@@ -1111,7 +1174,8 @@ class StreamingLLaDA3:
                 up = up.clamp(min=-lim, max=lim)
             act = (gate * up).contiguous()
             _quant.gpu_w4_gemv(act, sv, sf, sg[:n], db, rows=h, k=ip, group=g, eb=eb,
-                               poff=mo["down_proj"][0], soff=mo["down_proj"][1], shared_x=False)
+                               poff=mo["down_proj"][0], soff=mo["down_proj"][1],
+                               zoff=mo["down_proj"][4], zpb=mo["down_proj"][5], shared_x=False)
             outs_all.index_copy_(0, pg[:n], db)
 
         # hit pairs first (overlaps the in-flight disk reads)
@@ -1171,10 +1235,11 @@ class StreamingLLaDA3:
         def body():
             for j in range(k):
                 raw = stg[j]
-                for (name, poff, pbytes, soff, sbytes, rows, cols), out_t in zip(mats, scratch):
+                for (name, poff, pbytes, soff, sbytes, zoff, zpb, rows, cols), out_t in zip(mats, scratch):
                     packed = raw[poff:poff + pbytes].view(rows, cols // 2)
                     scales = raw[soff:soff + sbytes].view(torch.float16).reshape(rows, cols // g)
-                    _quant.gpu_unpack_g32(packed, scales, g, out=out_t)
+                    zp_t = raw[zoff:zoff + zpb * rows].view(rows, zpb) if zpb else None
+                    _quant.gpu_unpack_g32(packed, scales, g, out=out_t, zp=zp_t)
                 gate = F.silu(F.linear(flat_buf, scratch[0]))
                 up = F.linear(flat_buf, scratch[1])
                 if lim is not None:
@@ -1231,8 +1296,8 @@ class StreamingLLaDA3:
         idx_v = idx[:ne]
         rec_u8 = self.arena.slot_view(layer_idx)
         rec_f16 = rec_u8.view(torch.float16)
-        mo = {name.split(".")[0]: (poff, soff, rows, cols)
-              for (name, poff, pbytes, soff, sbytes, rows, cols) in mats}
+        mo = {name.split(".")[0]: (poff, soff, rows, cols, zoff, zpb)
+              for (name, poff, pbytes, soff, sbytes, zoff, zpb, rows, cols) in mats}
         hp = self.hidden_size
         ip = mo["up_proj"][2]  # inter size (768)
         # M18a: full-k graph also does weight-combine + shared expert + add
@@ -1251,10 +1316,12 @@ class StreamingLLaDA3:
             _quant.gpu_w4_gemv(flat_buf.view(-1), rec_u8, rec_f16, idx_v, g_out,
                                rows=ip, k=hp, group=g, eb=eb,
                                poff=mo["gate_proj"][0], soff=mo["gate_proj"][1],
+                               zoff=mo["gate_proj"][4], zpb=mo["gate_proj"][5],
                                block_k=self._gemv_bk, num_warps=self._gemv_nw)
             _quant.gpu_w4_gemv(flat_buf.view(-1), rec_u8, rec_f16, idx_v, u_out,
                                rows=ip, k=hp, group=g, eb=eb,
                                poff=mo["up_proj"][0], soff=mo["up_proj"][1],
+                               zoff=mo["up_proj"][4], zpb=mo["up_proj"][5],
                                block_k=self._gemv_bk, num_warps=self._gemv_nw)
             gate = F.silu(g_out)
             up = u_out
@@ -1265,6 +1332,7 @@ class StreamingLLaDA3:
             _quant.gpu_w4_gemv(act, rec_u8, rec_f16, idx_v, d_out,
                                rows=hp, k=ip, group=g, eb=eb,
                                poff=mo["down_proj"][0], soff=mo["down_proj"][1],
+                               zoff=mo["down_proj"][4], zpb=mo["down_proj"][5],
                                shared_x=False,
                                block_k=self._gemv_bk, num_warps=self._gemv_nw)
             y_buf.view(ne, hp).copy_(d_out)
@@ -1479,7 +1547,7 @@ class StreamingLLaDA3:
         if self._prefill_scratch is None:
             self._prefill_scratch = [
                 torch.empty((rows, cols), dtype=torch.bfloat16, device=dev)
-                for (_, _, _, _, _, rows, cols) in self._q4_mats
+                for (_, _, _, _, _, _, _, rows, cols) in self._q4_mats
             ]
         scratch = self._prefill_scratch
         experts_mod = mlp.experts
@@ -1560,21 +1628,18 @@ class StreamingLLaDA3:
                             wg, wu, wd = self._unpack_raw_to_scratch(raw)
                         run(e, wg, wu, wd)
                     elif e in desired:
-                        sd = {}
-                        for name, poff, pbytes, soff, sbytes, rows, cols in mats:
-                            packed = raw[poff:poff + pbytes].view(rows, cols // 2)
-                            scales = raw[soff:soff + sbytes].view(torch.float16).reshape(rows, cols // g)
-                            sd[name] = _quant.gpu_unpack_g32(packed, scales, g)
+                        sd = self._unpack_record_sd(raw)
                         mod = experts_mod[e]
                         res = mod.load_state_dict(sd, strict=False, assign=True)
                         if res.missing_keys or res.unexpected_keys:
                             raise RuntimeError(f"prefill q4 assign mismatch L{li} e{e}")
                         run(e, mod.gate_proj.weight, mod.up_proj.weight, mod.down_proj.weight)
                     else:
-                        for (name, poff, pbytes, soff, sbytes, rows, cols), out_t in zip(mats, scratch):
+                        for (name, poff, pbytes, soff, sbytes, zoff, zpb, rows, cols), out_t in zip(mats, scratch):
                             packed = raw[poff:poff + pbytes].view(rows, cols // 2)
                             scales = raw[soff:soff + sbytes].view(torch.float16).reshape(rows, cols // g)
-                            _quant.gpu_unpack_g32(packed, scales, g, out=out_t)
+                            zp_t = raw[zoff:zoff + zpb * rows].view(rows, zpb) if zpb else None
+                            _quant.gpu_unpack_g32(packed, scales, g, out=out_t, zp=zp_t)
                         run(e, scratch[0], scratch[1], scratch[2])
                     self.stats.reads += 1
                     self.stats.bytes_read += eb
@@ -1675,6 +1740,48 @@ class StreamingLLaDA3:
     # cache's state into them before replay and writes it back after replay so
     # any TrackedCache (fresh / restored from a prefix snapshot / cloned) works
     # and no two caches ever alias the graph buffers.
+    # ---- M19: int8 KDA projections --------------------------------------
+    _KDA_W8_PROJS = ("q_proj", "k_proj", "v_proj", "f_proj", "g_proj", "o_proj")
+
+    def _install_kda_w8_projections(self) -> int:
+        """Quantise the 6 big KDA projection linears to row-wise int8 (M19).
+
+        Called right after ``materialize_nonexperts`` and before the KDA
+        decode graphs are captured.  ``LLADA3_NO_KDA_W8=1`` disables.
+        """
+        if (self.device.type != "cuda" or not self.resident_layers
+                or os.environ.get("LLADA3_NO_KDA_W8", "0") in ("1", "true", "yes")):
+            return 0
+        t0 = time.time()
+        n = 0
+        for li, layer in enumerate(self.layers):
+            if getattr(layer, "attention_layer_type", "attention") == "attention":
+                continue
+            attn = layer.attention
+            for name in self._KDA_W8_PROJS:
+                lin = getattr(attn, name, None)
+                if not isinstance(lin, nn.Linear):
+                    continue
+                w = lin.weight
+                if w.device.type != "cuda" or w.dim() != 2:
+                    continue
+                rows, k = int(w.shape[0]), int(w.shape[1])
+                bk, nw = (512, 2) if rows >= k else (256, 4)
+                if k % bk:
+                    bk = next((b for b in (256, 128, 64, 32) if k % b == 0), 0)
+                    if not bk:
+                        continue
+                try:
+                    wq, sc = _quant.quantize_w8_rowwise(w.detach(), chunk=4096)
+                    setattr(attn, name, _W8Linear(wq, sc, block_k=bk, num_warps=nw))
+                    n += 1
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[rt] KDA W8 skipped for layer {li} {name}: "
+                          f"{type(exc).__name__}: {exc}", file=sys.stderr)
+        self.kda_w8_seconds = time.time() - t0
+        self.kda_w8_modules = n
+        return n
+
     def _make_kda_graph_state(self, layer_idx: int) -> dict:
         attn = self.layers[layer_idx].attention
         dev = self.device
@@ -1684,7 +1791,7 @@ class StreamingLLaDA3:
         kdim = int(attn.q_proj.out_features)
         vdim = int(attn.v_proj.out_features)
         W = int(attn.conv_size)
-        dtype = attn.q_proj.weight.dtype
+        dtype = torch.bfloat16
         rec = torch.zeros((1, H, hk, hd), dtype=torch.float32, device=dev)
         convs = (
             torch.zeros((1, kdim, W), dtype=dtype, device=dev),

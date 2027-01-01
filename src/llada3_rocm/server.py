@@ -324,6 +324,23 @@ def safe_len(text: str, stops: Sequence[str]) -> int:
     return len(text) - hold
 
 
+def stable_decode(tokenizer, ids: Sequence[int]) -> str:
+    """Decode ``ids`` without emitting a trailing incomplete UTF-8 character.
+
+    Byte-level BPE can encode one multi-byte character (e.g. a rare CJK glyph
+    or a sub/superscript) as several tokens.  Decoding the prefix ends in an
+    incomplete UTF-8 sequence that the tokenizer renders as U+FFFD; emitting
+    that replacement character permanently corrupts the stream because the
+    next token only fixes the *new* decode, not the text already sent.
+    Holding back trailing U+FFFD lets the character appear whole one token
+    later (seen in M17: 螯 / ₈ / ⁺ / ₂ came out as '�').
+    """
+    text = tokenizer.decode(list(ids), skip_special_tokens=True)
+    if "\ufffd" in text:
+        text = text.rstrip("\ufffd")
+    return text
+
+
 class TextStreamer:
     """Growing token ids -> incremental ``reasoning`` / ``content`` deltas.
 
@@ -349,7 +366,7 @@ class TextStreamer:
     def _flush(self) -> List[Dict[str, str]]:
         if self.done_reason is not None:
             return []
-        text = self.tok.decode(self.ids, skip_special_tokens=True)
+        text = stable_decode(self.tok, self.ids)
         self.text = text
         r_full, c_full, _ = split_thinking(text, self.thinking)
 

@@ -319,6 +319,16 @@ E:\LLaDA3-ROCm\                 # 项目根（不进 git）
   （LAST_LOGIT_MAX 24.25）；`m18_mla_equiv` ON/OFF token 一致，prefill logits 逐位一致；`pytest` 73 passed。
   → `docs/M18_REPORT.md`
 
+### M19（量化+优化）非对称 W4 g32 + KDA W8 投影 + detokenize 修复
+- **状态（2027-01-02）✅**：① **非对称 W4 g32（`w4g32_asym`）**：per-group 4-bit 零点（两枚/字节打包），scale 做 LS 复算 + ×{0.97..1.03}
+  网格搜索取 MSE 最小；真实权重 SQNR 20.25→**22.18 dB（+1.94）**，swiglu 代理误差 0.1732→**0.1355**，体积仅 **+2.78%**
+  （expert 3.318→3.410MB，`q4/` 64→66GB；`q4_sym_m18` 保留为旧格式备份）。GEMV 核新增 `ZOFF/ZPB` constexpr、解包核 `_unpack_g32_asym_kernel`。
+  ② **KDA W8 投影**：35 层 KDA 的 6 个大投影（210 个 nn.Linear）改 int8 行级 + `_W8Linear`/`gpu_w8_gemv_row`
+  （`LLADA3_NO_KDA_W8=1` 可关；单 token 快路径，prefill/self-spec 回退）；基准 4096×2560 125→44.2µs；固定 token 流 A/B 122.4→109.0ms
+  （8.17→9.17 tok/s，−11%）；显存 38.10→35.90GB。③ **detokenize**：新增 `stable_decode` 去掉字节未齐时末尾 U+FFFD
+  （生僻字/上下标不再变 FFFD）。端到端 504+128 **8.33→9.27 tok/s**（last50 8.97，TTFT 13.13→**11.37s**，gpu_peak 37.18GB，
+  host_peak 11.44GB，hit 92.1%，0.087 GB/token，7 项 DoD PASS）；`pytest` **75 passed**。→ `docs/M19_REPORT.md`
+
 ---
 
 ## 6. 风险登记表（v0.2）

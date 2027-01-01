@@ -58,6 +58,77 @@ def unpack_matrix(packed: torch.Tensor, scales: torch.Tensor, group: int = GROUP
 
 
 # --------------------------------------------------------------------------
+# M19: asymmetric W4 g32 ("w4g32_asym"): per-group min/max affine grid with a
+# 4-bit zero point.  Record = packed + scales + zp (zp packed two per byte,
+# low nibble = even group).  Measured on real experts: SQNR 20.25 -> 22.2 dB
+# (+1.94 dB) for +2.8% bytes (4.625 vs 4.5 bit/weight); see docs/M19_REPORT.md.
+# --------------------------------------------------------------------------
+def pack_matrix_asym(w: torch.Tensor, group: int = GROUP
+                     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Quantize [rows, cols] -> (packed uint8, scales fp16 [rows,G], zp uint8 [rows,ceil(G/2)]).
+
+    Per group: unsigned 4-bit codes ``q`` in [0, 15] with
+    ``x ~= (q - zp) * scale``.  Scale is first ``(max-min)/15`` with
+    ``zp = round(-min/scale)``, then refined by least squares and a small
+    multiplicative search (the same idea as k-quant's per-block scale search).
+    """
+    if w.dim() != 2:
+        raise ValueError(f"expected 2-D matrix, got {tuple(w.shape)}")
+    rows, cols = w.shape
+    if cols % group:
+        raise ValueError(f"cols={cols} not divisible by group={group}")
+    G = cols // group
+    x = w.float().reshape(rows, G, group)
+    mn = x.amin(-1, keepdim=True)
+    mx = x.amax(-1, keepdim=True)
+    sc = ((mx - mn) / 15.0).clamp(min=1e-6)
+    zp = torch.round(-mn / sc).clamp(0, 15)           # [rows, G, 1] float
+    q = (torch.round(x / sc) + zp).clamp(0, 15)
+    # least-squares scale for the chosen codes
+    qm = q - zp
+    denom = (qm * qm).sum(-1, keepdim=True).clamp(min=1e-9)
+    sc = ((qm * x).sum(-1, keepdim=True) / denom).clamp(min=1e-6)
+    best_q = None
+    best_sc = None
+    best_err = None
+    for f in (0.97, 0.985, 1.0, 1.015, 1.03):
+        s = (sc * f).clamp(min=1e-6)
+        qf = (torch.round(x / s) + zp).clamp(0, 15)
+        err = (((qf - zp) * s - x) ** 2).mean(-1, keepdim=True)
+        if best_err is None:
+            best_err, best_q, best_sc = err, qf, s
+        else:
+            m = err < best_err
+            best_err = torch.where(m, err, best_err)
+            best_q = torch.where(m, qf, best_q)
+            best_sc = torch.where(m, s, best_sc)
+    q = best_q.to(torch.uint8).reshape(rows, G, group)
+    sc = best_sc.squeeze(-1).to(torch.float16).contiguous()   # [rows, G]
+    packed = (q[..., 0::2] | (q[..., 1::2] << 4)).reshape(rows, cols // 2).contiguous()
+    zpu = zp.squeeze(-1).to(torch.uint8)                        # [rows, G]
+    if G % 2:
+        zpu = torch.cat([zpu, torch.zeros(rows, 1, dtype=torch.uint8, device=w.device)], dim=1)
+    zp_packed = (zpu[:, 0::2] | (zpu[:, 1::2] << 4)).contiguous()
+    return packed, sc, zp_packed
+
+
+def unpack_matrix_asym(packed: torch.Tensor, scales: torch.Tensor, zp: torch.Tensor,
+                       group: int = GROUP, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    """Inverse of :func:`pack_matrix_asym`."""
+    rows = packed.shape[0]
+    cols = packed.shape[1] * 2
+    G = cols // group
+    lo = (packed & 0x0F).to(torch.int16)
+    hi = ((packed >> 4) & 0x0F).to(torch.int16)
+    q = torch.stack([lo, hi], dim=-1).reshape(rows, G, group)
+    zlo = (zp & 0x0F).to(torch.int16)
+    zhi = ((zp >> 4) & 0x0F).to(torch.int16)
+    z = torch.stack([zlo, zhi], dim=-1).reshape(rows, -1)[:, :G].to(torch.float32)
+    w = (q.to(torch.float32) - z.unsqueeze(-1)) * scales.float().unsqueeze(-1)
+    return w.reshape(rows, cols).to(dtype)
+
+
+# --------------------------------------------------------------------------
 # Triton fused unpack (optional; gfx1151 via triton-windows)
 # --------------------------------------------------------------------------
 _TRITON_KERNELS = None
@@ -81,27 +152,51 @@ def _get_triton_kernels():
             sc = tl.load(scales_ptr + row * n_groups + cols // 32, mask=mask).to(tl.float32)
             tl.store(out_ptr + row * C + cols, (q * sc).to(tl.bfloat16), mask=mask)
 
-        _TRITON_KERNELS = (triton, _unpack_g32_kernel)
+        @triton.jit
+        def _unpack_g32_asym_kernel(packed_ptr, scales_ptr, zp_ptr, out_ptr, C, n_groups,
+                                    ZPB, BLOCK: tl.constexpr):
+            row = tl.program_id(0)
+            cb = tl.program_id(1)
+            cols = cb * BLOCK + tl.arange(0, BLOCK)
+            mask = cols < C
+            byte = tl.load(packed_ptr + row * (C // 2) + cols // 2, mask=mask)
+            q = tl.where(cols % 2 == 0, byte & 0x0F, (byte >> 4) & 0x0F).to(tl.float32)
+            gi = cols // 32
+            zb = tl.load(zp_ptr + row * ZPB + gi // 2, mask=mask)
+            z = tl.where((gi & 1) == 0, zb & 0x0F, (zb >> 4) & 0x0F).to(tl.float32)
+            sc = tl.load(scales_ptr + row * n_groups + gi, mask=mask).to(tl.float32)
+            tl.store(out_ptr + row * C + cols, ((q - z) * sc).to(tl.bfloat16), mask=mask)
+
+        _TRITON_KERNELS = (triton, _unpack_g32_kernel, _unpack_g32_asym_kernel)
     return _TRITON_KERNELS
 
 
 def gpu_unpack_g32(packed: torch.Tensor, scales: torch.Tensor, group: int = GROUP,
-                   out: Optional[torch.Tensor] = None) -> torch.Tensor:
+                   out: Optional[torch.Tensor] = None,
+                   zp: Optional[torch.Tensor] = None) -> torch.Tensor:
     """Fused GPU unpack: packed [rows, cols/2] uint8 + scales [rows, cols/g] fp16 -> bf16 [rows, cols].
 
+    When ``zp`` ([rows, ceil(g/2)] uint8, M19 asym format) is given, decodes
+    ``(q - zp) * scale`` instead of the two's-complement symmetric code.
     Requires contiguous inputs on a CUDA/ROCm device.  Falls back to
-    :func:`unpack_matrix` when Triton is unavailable.
+    :func:`unpack_matrix` / :func:`unpack_matrix_asym` when Triton is unavailable.
     """
     rows, half = packed.shape
     cols = half * 2
     if out is None:
         out = torch.empty((rows, cols), dtype=torch.bfloat16, device=packed.device)
     try:
-        triton, kernel = _get_triton_kernels()
+        triton, kernel, kernel_asym = _get_triton_kernels()
     except Exception:  # noqa: BLE001
+        if zp is not None:
+            return unpack_matrix_asym(packed, scales, zp, group, dtype=torch.bfloat16)
         return unpack_matrix(packed, scales, group, dtype=torch.bfloat16)
     grid = (rows, triton.cdiv(cols, 512))
-    kernel[grid](packed, scales, out, cols, cols // group, BLOCK=512)
+    if zp is not None:
+        kernel_asym[grid](packed, scales, zp, out, cols, cols // group,
+                          int(zp.shape[1]), BLOCK=512)
+    else:
+        kernel[grid](packed, scales, out, cols, cols // group, BLOCK=512)
     return out
 
 
@@ -121,6 +216,7 @@ def _get_triton_gemv():
             EB: tl.constexpr, POFF: tl.constexpr, SOFF: tl.constexpr,
             SHARED_X: tl.constexpr, X_STRIDE: tl.constexpr,
             BLOCK_K: tl.constexpr,
+            ZOFF: tl.constexpr, ZPB: tl.constexpr,
         ):
             """y[e, row] = dot(x[e], bf16(dequant(rec[slot[e]], row))) in fp32."""
             e = tl.program_id(0)
@@ -138,9 +234,16 @@ def _get_triton_gemv():
                 cols = k0 + tl.arange(0, BLOCK_K)
                 pb = tl.load(p_row + (cols // 2))
                 nib = tl.where((cols & 1) == 0, pb & 0x0F, (pb >> 4) & 0x0F).to(tl.int32)
-                q = tl.where(nib > 7, nib - 16, nib).to(tl.float32)
                 sc = tl.load(s_row + (cols // GROUP)).to(tl.float32)
-                w = (q * sc).to(tl.bfloat16).to(tl.float32)
+                if ZPB > 0:
+                    gi = cols // GROUP
+                    zb = tl.load(rec_ptr + base + ZOFF + row * ZPB + gi // 2)
+                    z = tl.where((gi & 1) == 0, zb & 0x0F, (zb >> 4) & 0x0F).to(tl.float32)
+                    w = (nib.to(tl.float32) - z) * sc
+                else:
+                    q = tl.where(nib > 7, nib - 16, nib).to(tl.float32)
+                    w = q * sc
+                w = w.to(tl.bfloat16).to(tl.float32)
                 xv = tl.load(x_row + cols).to(tl.float32)
                 acc += w * xv
             y = tl.sum(acc, axis=0)
@@ -154,20 +257,28 @@ def gpu_w4_gemv(x: torch.Tensor, rec_u8: torch.Tensor, rec_f16: torch.Tensor,
                 slots: torch.Tensor, out: torch.Tensor, *,
                 rows: int, k: int, group: int, eb: int, poff: int, soff: int,
                 shared_x: bool = True, block_k: int = 256,
-                num_warps: int = 4) -> torch.Tensor:
+                num_warps: int = 4, zoff: int = 0, zpb: int = 0) -> torch.Tensor:
     """Fused W4 dequant-GEMV for ``ne = slots.numel()`` experts at once.
 
     ``rec_u8`` is the uint8 arena (record bytes), ``rec_f16`` the same buffer
     viewed as float16 (for the scales).  ``x`` is [K] (shared_x) or [ne, K];
     ``out`` is bf16 [ne, rows].  Weights are rounded to bf16 before the
     multiply, same as unpack-then-F.linear; accumulation is fp32.
+    ``zoff``/``zpb`` (M19 asym format): byte offset and per-row byte length of
+    the packed 4-bit zero points inside the record; ``zpb=0`` selects the
+    symmetric two's-complement code.
     """
     triton, kernel = _get_triton_gemv()
     ne = int(slots.numel())
+    if zpb:
+        assert zpb == (k // group + 1) // 2, (zpb, k, group)
+    else:
+        zoff = 0
     kernel[(ne, rows)](x, rec_u8, rec_f16, slots, out,
                        ROWS=rows, K=k, GROUP=group, EB=eb, POFF=poff, SOFF=soff,
                        SHARED_X=shared_x, X_STRIDE=k if not shared_x else 0,
-                       BLOCK_K=block_k, num_warps=int(num_warps))
+                       BLOCK_K=block_k, ZOFF=int(zoff), ZPB=int(zpb),
+                       num_warps=int(num_warps))
     return out
 
 
@@ -251,6 +362,48 @@ def _get_triton_w8():
     return _TRITON_W8
 
 
+# Row-per-program int8 GEMV: contiguous BLOCK_K loads of one weight row, which
+# reaches ~2x the bf16 linear bandwidth on the KDA projection shapes (M19).
+_TRITON_W8_ROW = None
+
+
+def _get_triton_w8_row():
+    global _TRITON_W8_ROW
+    if _TRITON_W8_ROW is None:
+        import triton
+        import triton.language as tl
+
+        @triton.jit
+        def _w8_row_kernel(x_ptr, w_ptr, s_ptr, out_ptr,
+                           K: tl.constexpr, BLOCK_K: tl.constexpr):
+            row = tl.program_id(0)
+            acc = tl.zeros([BLOCK_K], dtype=tl.float32)
+            for k0 in tl.static_range(0, K, BLOCK_K):
+                cols = k0 + tl.arange(0, BLOCK_K)
+                w = tl.load(w_ptr + row * K + cols).to(tl.float32)
+                x = tl.load(x_ptr + cols).to(tl.float32)
+                acc += w * x
+            s = tl.load(s_ptr + row).to(tl.float32)
+            tl.store(out_ptr + row, (tl.sum(acc, axis=0) * s).to(tl.bfloat16))
+
+        _TRITON_W8_ROW = (triton, _w8_row_kernel)
+    return _TRITON_W8_ROW
+
+
+def gpu_w8_gemv_row(x: torch.Tensor, wq: torch.Tensor, scale: torch.Tensor,
+                    out: Optional[torch.Tensor] = None, *,
+                    block_k: int = 1024, num_warps: int = 4) -> torch.Tensor:
+    """y = (wq @ x) * scale for x bf16 [K], wq int8 [ROWS, K] (K power-of-2 multiple of block_k)."""
+    rows, k = wq.shape
+    if k % block_k:
+        raise ValueError(f"K={k} must be a multiple of block_k={block_k}")
+    if out is None:
+        out = torch.empty((rows,), dtype=torch.bfloat16, device=wq.device)
+    triton, kernel = _get_triton_w8_row()
+    kernel[(rows,)](x, wq, scale, out, K=k, BLOCK_K=block_k, num_warps=num_warps)
+    return out
+
+
 @torch.no_grad()
 def quantize_w8_rowwise(weight: torch.Tensor, chunk: int = 8192) -> Tuple[torch.Tensor, torch.Tensor]:
     """Per-row absmax int8 quantization of a [ROWS, K] bf16/fp32 matrix.
@@ -291,7 +444,9 @@ def gpu_w8_gemv(x: torch.Tensor, wq: torch.Tensor, scale: torch.Tensor,
 # layout (bytes offsets) for one expert record
 # --------------------------------------------------------------------------
 def make_layout(hidden: int = 2560, inter: int = 768, group: int = GROUP,
-                experts: int = 512) -> dict:
+                experts: int = 512, fmt: str = "w4g32") -> dict:
+    """Record layout. ``fmt='w4g32'`` (symmetric, M4) or ``'w4g32_asym'`` (M19)."""
+    asym = fmt == "w4g32_asym"
     mats = []
     off = 0
     for name, r, c in MATRICES:
@@ -301,14 +456,21 @@ def make_layout(hidden: int = 2560, inter: int = 768, group: int = GROUP,
             raise ValueError(f"{name}: cols={cols} not divisible by group={group}")
         pbytes = rows * (cols // 2)
         sbytes = rows * (cols // group) * 2
-        mats.append({
+        m = {
             "name": name, "rows": rows, "cols": cols,
             "packed_off": off, "packed_bytes": pbytes,
             "scales_off": off + pbytes, "scales_bytes": sbytes,
-        })
-        off += pbytes + sbytes
+        }
+        if asym:
+            zbytes = rows * ((cols // group + 1) // 2)
+            m["zmin_off"] = off + pbytes + sbytes
+            m["zmin_bytes"] = zbytes
+            off += pbytes + sbytes + zbytes
+        else:
+            off += pbytes + sbytes
+        mats.append(m)
     return {"hidden": hidden, "inter": inter, "group": group, "experts": experts,
-            "matrices": mats, "expert_bytes": off}
+            "format": fmt, "matrices": mats, "expert_bytes": off}
 
 
 def save_layout(layout: dict, q4_dir: str) -> None:
@@ -327,15 +489,22 @@ def load_layout(q4_dir: str) -> dict:
 # --------------------------------------------------------------------------
 def quantize_expert(sw, layer: int, e: int, layout: dict, device: str = "cuda") -> bytes:
     """Read expert (layer, e) from BF16 shards, return its quantized record bytes."""
+    asym = layout.get("format") == "w4g32_asym"
     buf = bytearray()
     for m in layout["matrices"]:
         key = f"model.layers.{layer}.mlp.experts.{e}.{m['name']}.weight"
         w = sw.tensor(key).to(device)
         if tuple(w.shape) != (m["rows"], m["cols"]):
             raise ValueError(f"{key}: shape {tuple(w.shape)} != {(m['rows'], m['cols'])}")
-        p, s = pack_matrix(w, layout["group"])
-        buf += p.cpu().numpy().tobytes()
-        buf += s.cpu().numpy().tobytes()
+        if asym:
+            p, s, z = pack_matrix_asym(w, layout["group"])
+            buf += p.cpu().numpy().tobytes()
+            buf += s.cpu().numpy().tobytes()
+            buf += z.cpu().numpy().tobytes()
+        else:
+            p, s = pack_matrix(w, layout["group"])
+            buf += p.cpu().numpy().tobytes()
+            buf += s.cpu().numpy().tobytes()
     if len(buf) != layout["expert_bytes"]:
         raise AssertionError(f"record size {len(buf)} != {layout['expert_bytes']}")
     return bytes(buf)
@@ -349,6 +518,7 @@ def dequant_expert_from_record(rec: bytes, layout: dict,
     The unpack runs **on ``device``** when given: unpacking 5.9M weights with
     torch elementwise ops on the CPU costs ~5.7ms, on the GPU ~0.5ms.
     """
+    asym = layout.get("format") == "w4g32_asym"
     out = {}
     g = layout["group"]
     for m in layout["matrices"]:
@@ -357,10 +527,17 @@ def dequant_expert_from_record(rec: bytes, layout: dict,
         sb = rec[m["scales_off"]:m["scales_off"] + m["scales_bytes"]]
         packed = torch.frombuffer(bytearray(pb), dtype=torch.uint8).reshape(rows, cols // 2)
         scales = torch.frombuffer(bytearray(sb), dtype=torch.float16).reshape(rows, cols // g)
-        if device is not None:
-            packed = packed.to(device)
-            scales = scales.to(device)
-        out[m["name"]] = unpack_matrix(packed, scales, g, dtype=dtype)
+        if asym:
+            zb = rec[m["zmin_off"]:m["zmin_off"] + m["zmin_bytes"]]
+            zp = torch.frombuffer(bytearray(zb), dtype=torch.uint8).reshape(rows, -1)
+            if device is not None:
+                packed, scales, zp = packed.to(device), scales.to(device), zp.to(device)
+            out[m["name"]] = unpack_matrix_asym(packed, scales, zp, g, dtype=dtype)
+        else:
+            if device is not None:
+                packed = packed.to(device)
+                scales = scales.to(device)
+            out[m["name"]] = unpack_matrix(packed, scales, g, dtype=dtype)
     return out
 
 

@@ -86,14 +86,18 @@ def main():
         m = mats[name]
         for _ in range(5):
             fn(x, rec, rec_f16, slots, out, rows=rows, k=k, group=g, eb=eb,
-               poff=m["packed_off"], soff=m["scales_off"], shared_x=shared_x, **kw)
+               poff=m["packed_off"], soff=m["scales_off"],
+               zoff=m.get("zmin_off", 0), zpb=(m.get("zmin_bytes", 0) // m["rows"]),
+               shared_x=shared_x, **kw)
         torch.cuda.synchronize()
         ms = 0.0
         n = 100
         for _ in range(n):
             e0 = torch.cuda.Event(True); e0.record()
             fn(x, rec, rec_f16, slots, out, rows=rows, k=k, group=g, eb=eb,
-               poff=m["packed_off"], soff=m["scales_off"], shared_x=shared_x, **kw)
+               poff=m["packed_off"], soff=m["scales_off"],
+               zoff=m.get("zmin_off", 0), zpb=(m.get("zmin_bytes", 0) // m["rows"]),
+               shared_x=shared_x, **kw)
             e1 = torch.cuda.Event(True); e1.record()
             torch.cuda.synchronize()
             ms += e0.elapsed_time(e1)
