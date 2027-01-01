@@ -153,7 +153,8 @@ def _get_triton_gemv():
 def gpu_w4_gemv(x: torch.Tensor, rec_u8: torch.Tensor, rec_f16: torch.Tensor,
                 slots: torch.Tensor, out: torch.Tensor, *,
                 rows: int, k: int, group: int, eb: int, poff: int, soff: int,
-                shared_x: bool = True, block_k: int = 256) -> torch.Tensor:
+                shared_x: bool = True, block_k: int = 256,
+                num_warps: int = 4) -> torch.Tensor:
     """Fused W4 dequant-GEMV for ``ne = slots.numel()`` experts at once.
 
     ``rec_u8`` is the uint8 arena (record bytes), ``rec_f16`` the same buffer
@@ -166,7 +167,123 @@ def gpu_w4_gemv(x: torch.Tensor, rec_u8: torch.Tensor, rec_f16: torch.Tensor,
     kernel[(ne, rows)](x, rec_u8, rec_f16, slots, out,
                        ROWS=rows, K=k, GROUP=group, EB=eb, POFF=poff, SOFF=soff,
                        SHARED_X=shared_x, X_STRIDE=k if not shared_x else 0,
-                       BLOCK_K=block_k, num_warps=4)
+                       BLOCK_K=block_k, num_warps=int(num_warps))
+    return out
+
+
+# --------------------------------------------------------------------------
+# Triton fused RMSNorm (M18: replaces the 7-op torch LLaDA3MoeRMSNorm chain)
+# --------------------------------------------------------------------------
+_TRITON_RMS = None
+
+
+def _get_triton_rms():
+    global _TRITON_RMS
+    if _TRITON_RMS is None:
+        import triton
+        import triton.language as tl
+
+        @triton.jit
+        def _rmsnorm_kernel(x_ptr, w_ptr, y_ptr, D, eps, BLOCK: tl.constexpr):
+            row = tl.program_id(0)
+            offs = tl.arange(0, BLOCK)
+            mask = offs < D
+            x = tl.load(x_ptr + row * D + offs, mask=mask, other=0.0).to(tl.float32)
+            var = tl.sum(x * x, axis=0) / D
+            rstd = tl.rsqrt(var + eps)
+            yb = (x * rstd).to(tl.bfloat16)
+            w = tl.load(w_ptr + offs, mask=mask, other=0.0)
+            out = (yb.to(tl.float32) * w.to(tl.float32)).to(tl.bfloat16)
+            tl.store(y_ptr + row * D + offs, out, mask=mask)
+
+        _TRITON_RMS = (triton, _rmsnorm_kernel)
+    return _TRITON_RMS
+
+
+def gpu_rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float,
+                out: Optional[torch.Tensor] = None) -> torch.Tensor:
+    """One-kernel RMSNorm: ``(bf16(x * rsqrt(mean(x^2) + eps))) * weight``.
+
+    ``x`` is a contiguous bf16 CUDA tensor ``[..., D]``, ``weight`` bf16 ``[D]``.
+    Mirrors the official LLaDA3MoeRMSNorm math (fp32 variance; cast back to
+    bf16 before the weight multiply).
+    """
+    D = int(weight.numel())
+    x2 = x.reshape(-1, D)
+    if out is None:
+        out = torch.empty_like(x2)
+    triton, kernel = _get_triton_rms()
+    block = triton.next_power_of_2(D)
+    kernel[(x2.shape[0],)](x2, weight, out, D, float(eps), BLOCK=block, num_warps=8)
+    return out
+
+
+# --------------------------------------------------------------------------
+# Triton int8 (W8) GEMV for the lm_head (M18c)
+# --------------------------------------------------------------------------
+_TRITON_W8 = None
+
+
+def _get_triton_w8():
+    global _TRITON_W8
+    if _TRITON_W8 is None:
+        import triton
+        import triton.language as tl
+
+        @triton.jit
+        def _w8_gemv_kernel(x_ptr, w_ptr, s_ptr, out_ptr, ROWS,
+                            K: tl.constexpr, BLOCK_N: tl.constexpr,
+                            BLOCK_K: tl.constexpr):
+            pid = tl.program_id(0)
+            rows = pid * BLOCK_N + tl.arange(0, BLOCK_N)
+            rmask = rows < ROWS
+            acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+            for k0 in tl.static_range(0, K, BLOCK_K):
+                cols = k0 + tl.arange(0, BLOCK_K)
+                x = tl.load(x_ptr + cols).to(tl.float32)
+                w = tl.load(w_ptr + rows[:, None] * K + cols[None, :],
+                            mask=rmask[:, None], other=0).to(tl.float32)
+                acc += tl.sum(w * x[None, :], axis=1)
+            scale = tl.load(s_ptr + rows, mask=rmask, other=0.0).to(tl.float32)
+            tl.store(out_ptr + rows, (acc * scale).to(tl.bfloat16), mask=rmask)
+
+        _TRITON_W8 = (triton, _w8_gemv_kernel)
+    return _TRITON_W8
+
+
+@torch.no_grad()
+def quantize_w8_rowwise(weight: torch.Tensor, chunk: int = 8192) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Per-row absmax int8 quantization of a [ROWS, K] bf16/fp32 matrix.
+
+    Done in row chunks: a single-shot version materialised ~5 GB of fp32
+    temporaries (w.float(), .abs(), w/scale, round) which on this UMA APU also
+    added ~4.6 GB to the process' host working set (DoD host<=16 GB).  Chunked
+    keeps the temporaries <100 MB; the per-row result is identical.
+    """
+    rows, k = weight.shape
+    dev = weight.device
+    wq = torch.empty((rows, k), dtype=torch.int8, device=dev)
+    scale = torch.empty((rows,), dtype=torch.float32, device=dev)
+    for s in range(0, rows, chunk):
+        e = min(rows, s + chunk)
+        w = weight[s:e].detach().float()
+        sc = w.abs().amax(dim=1).clamp(min=1e-8) / 127.0
+        wq[s:e] = torch.round(w / sc[:, None]).clamp(-127, 127).to(torch.int8)
+        scale[s:e] = sc
+    return wq, scale
+
+
+def gpu_w8_gemv(x: torch.Tensor, wq: torch.Tensor, scale: torch.Tensor,
+                out: Optional[torch.Tensor] = None, *, block_n: int = 8,
+                block_k: int = 256, num_warps: int = 4) -> torch.Tensor:
+    """y = (wq @ x) * scale, x bf16 [K], wq int8 [ROWS, K], out bf16 [ROWS]."""
+    rows, k = wq.shape
+    if out is None:
+        out = torch.empty((rows,), dtype=torch.bfloat16, device=wq.device)
+    triton, kernel = _get_triton_w8()
+    grid = (triton.cdiv(rows, block_n),)
+    kernel[grid](x, wq, scale, out, rows, K=k, BLOCK_N=block_n,
+                 BLOCK_K=block_k, num_warps=num_warps)
     return out
 
 

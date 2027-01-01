@@ -238,10 +238,14 @@ def _stream_moe_forward(self, hidden_states):
     """
     identity = hidden_states
     bsz, seq_len, h = hidden_states.shape
+    _t0 = time.perf_counter()
     topk_idx, topk_weight, router_logits = self.gate(hidden_states)  # router-first
     pool = self._m3_pool
     li = self._m3_layer_idx
     rt = pool.rt
+    prof = getattr(rt, "_moe_prof", None)  # optional host-time breakdown (M18 probes)
+    if prof is not None:
+        prof["gate"] += time.perf_counter() - _t0
     n_tok, k = topk_idx.shape
     if (n_tok > 1 and getattr(rt, "spec_fused_moe", False)
             and getattr(rt, "_spec_pass", False)
@@ -257,7 +261,11 @@ def _stream_moe_forward(self, hidden_states):
             y = y + self.shared_experts(identity)
         return y, (router_logits.view(bsz, seq_len, -1), topk_idx.view(bsz, seq_len, -1))
 
+    if prof is not None:
+        _ts = time.perf_counter()
     idx_cpu = topk_idx.cpu().numpy()
+    if prof is not None:
+        prof["sync"] += time.perf_counter() - _ts
     flat = hidden_states.reshape(-1, h)
     if n_tok == 1:
         # decode fast path: every selected expert sees the same single token, so
@@ -282,7 +290,11 @@ def _stream_moe_forward(self, hidden_states):
                         miss_e.append(e)
                     else:
                         hit_e.append(e)
+                if prof is not None:
+                    _tsub = time.perf_counter()
                 futs = rt._decode_submit_misses(li, miss_e) if miss_e else None
+                if prof is not None:
+                    prof["submit"] += time.perf_counter() - _tsub
                 for e in hit_e:
                     arena.touch(li, e)
                 if (miss_e and hit_e and rt.use_fused_gemv
@@ -307,9 +319,19 @@ def _stream_moe_forward(self, hidden_states):
                                      dim=0)[perm]
                 else:
                     if miss_e:
+                        if prof is not None:
+                            _tl = time.perf_counter()
                         rt._decode_load_misses_packed(li, miss_e, futs)
+                        if prof is not None:
+                            prof["load"] += time.perf_counter() - _tl
                     rows = [arena.lookup(li, e) for e in order]
-                    rt._run_expert_graph(li, rows, flat, lim)
+                    rt._run_expert_graph(li, rows, flat, lim, topk_weight)
+                    if rt._expert_graph_fused.get(li, False):
+                        # M18a: the graph already produced weighted expert sum
+                        # + shared expert (+ add) in one replay -> final MoE y.
+                        pool.trim(li)
+                        return rt._g_yout, (router_logits.view(bsz, seq_len, -1),
+                                             topk_idx.view(bsz, seq_len, -1))
                     outs = rt._g_y  # [k, 1, h]
             else:
                 # M5e eager packed path (fallback / non-bf16 / duplicate experts)
@@ -654,6 +676,20 @@ class StreamingLLaDA3:
         self._load_into(model.norm, "model.norm.")
         self.lm_head = nn.Linear(self.hidden_size, self.vocab_size, bias=False, device="meta")
         self._load_into(self.lm_head, "lm_head.")
+        # M18c: per-row int8 lm_head used for single-token (M=1) decode logits.
+        # 157184 x 2560 bf16 = 0.805 GB/step (~3.7 ms, bandwidth bound); int8
+        # halves it (~1.9 ms).  Profiled: top1 10/10, top5 5/5, mean|dlogit|
+        # ~0.011, KL ~1e-4 on real decode hidden states (probe/m18_lmhead_w8.py).
+        self._lmhead_w8 = None
+        self._lmhead_w8_scale = None
+        if (os.environ.get("LLADA3_NO_LMHEAD_W8", "0") not in ("1", "true", "yes")
+                and self.device.type == "cuda"
+                and self.lm_head.weight.device.type == "cuda"):
+            try:
+                wq, sc = _quant.quantize_w8_rowwise(self.lm_head.weight)
+                self._lmhead_w8, self._lmhead_w8_scale = wq, sc
+            except Exception as exc:  # noqa: BLE001
+                print(f"[rt] lm_head W8 disabled: {type(exc).__name__}: {exc}", file=sys.stderr)
 
         # router experts: packed W4 arena (M5e) or unpacked bf16 ExpertLRU
         if packed_arena is None:
@@ -710,11 +746,48 @@ class StreamingLLaDA3:
             "LLADA3_MISS_OVERLAP", "0") in ("1", "true", "yes")
         self._expert_graphs_sub: Dict[object, object] = {}
         self._g_y2 = None
+        # M18a: fuse weighted-sum + shared expert into the per-layer expert graph
+        # (one replay does experts -> weight -> +shared; saves the host tail and
+        # ~9 kernel launches per MoE layer).
+        # NOTE: opt-in -- measured ~+6 ms/step (the in-graph tail ran slower on
+        # GPU than eager: expert_graph span 34.5 ms vs 25.5+4.2+~2); see M18 report.
+        self.fuse_expert_tail = os.environ.get(
+            "LLADA3_EXPERT_TAIL_FUSE", "0") in ("1", "true", "yes")
+        self._expert_graph_fused: Dict[int, bool] = {}
+        self._g_yout = None
+        self._g_w = None
+        # M18: Triton W4 GEMV launch config inside the expert graphs
+        # ("block_k:num_warps", default 256:4 == M5g).
+        _cfg = os.environ.get("LLADA3_GEMV_CFG", "64:1").split(":")
+        self._gemv_bk, self._gemv_nw = int(_cfg[0]), int(_cfg[1])
         # M15: per-layer decode CUDA graphs for the KDA (linear-attention) layers
         self.use_kda_layer_graph = os.environ.get(
             "LLADA3_NO_KDA_GRAPH", "0") not in ("1", "true", "yes")
         self._kda_g: Dict[int, dict] = {}
         self.kda_graph_seconds: float = 0.0
+        # M18a: per-layer decode CUDA graphs for the two small MoE auxiliaries
+        # (router gate + shared expert) and a pinned staging buffer for the
+        # expert-graph slot index (async pinned->GPU instead of a blocking
+        # pageable H2D copy on every layer).
+        self.use_mlp_aux_graph = os.environ.get(
+            "LLADA3_MLP_AUX_GRAPH", "0") in ("1", "true", "yes")
+        self._gate_g: Dict[int, dict] = {}
+        self._se_g: Dict[int, dict] = {}
+        self.mlp_aux_graph_seconds: float = 0.0
+        self._g_idx_pin: Dict[int, torch.Tensor] = {}
+        # NOTE: opt-in -- on this ROCm stack a pinned non_blocking H2D copy
+        # followed by a graph replay was measured slower than the blocking
+        # pageable copy it replaces (docs/M18_REPORT.md).
+        self._use_gidx_pin = os.environ.get(
+            "LLADA3_GIDX_PIN", "0") in ("1", "true", "yes")
+        # M18b: per-layer decode CUDA graphs for the 7 MLA layers (static
+        # capacity-doubling KV buffers + precomputed additive mask).
+        self.use_mla_layer_graph = os.environ.get(
+            "LLADA3_NO_MLA_GRAPH", "0") not in ("1", "true", "yes")
+        self._mla_g: Dict[int, dict] = {}
+        self.mla_graph_seconds: float = 0.0
+        self._mla_mask_bufs: Dict[int, torch.Tensor] = {}
+        self._mla_mask_state: Dict[int, int] = {}
         self.release_after_layer = release_after_layer and not resident_layers
         if resident_layers:
             # M5: all non-expert tensors stay on the device for the whole session
@@ -731,10 +804,17 @@ class StreamingLLaDA3:
             install_hooks = True
         if install_hooks:
             self._install_layer_hooks()
+        # M18: one-kernel RMSNorm fast path (before any graph capture so the
+        # KDA / MLA graphs record the Triton kernel, not the 7-op torch chain)
+        self._install_rmsnorm_fastpath()
         if patch_moe:
             self._patch_moe_blocks()
         # M15: build decode graphs for KDA layers (after weights are resident)
         self._build_kda_layer_graphs()
+        # M18a: capture the per-layer router gate / shared-expert decode graphs
+        self._build_mlp_aux_graphs()
+        # M18b: capture the 7 MLA layers' decode graphs
+        self._build_mla_layer_graphs()
 
     # ---- io -----------------------------------------------------------
     def _shard_path(self, shard: str) -> str:
@@ -1143,6 +1223,8 @@ class StreamingLLaDA3:
             self._g_y = torch.empty((k, 1, self.hidden_size), dtype=torch.bfloat16, device=dev)
             self._g_y2 = torch.empty((k, 1, self.hidden_size), dtype=torch.bfloat16, device=dev)
             self._g_idx = torch.zeros((k,), dtype=torch.long, device=dev)
+            self._g_w = torch.zeros((k,), dtype=torch.float32, device=dev)
+            self._g_yout = torch.empty((1, 1, self.hidden_size), dtype=torch.bfloat16, device=dev)
             self._g_bufs = True
         flat_buf, idx = self._g_flat, self._g_idx
         y_buf = (self._g_y if out_slot == 0 else self._g_y2)[:ne]
@@ -1153,6 +1235,14 @@ class StreamingLLaDA3:
               for (name, poff, pbytes, soff, sbytes, rows, cols) in mats}
         hp = self.hidden_size
         ip = mo["up_proj"][2]  # inter size (768)
+        # M18a: full-k graph also does weight-combine + shared expert + add
+        shared = getattr(self.layers[layer_idx].mlp, "shared_experts", None)
+        fuse_tail = bool(
+            ne == k and out_slot == 0 and self.fuse_expert_tail
+            and self.arena is not None and self.resident_layers
+            and not (self.use_mlp_aux_graph and self._se_g)
+            and (shared is None or shared.gate_proj.weight.device.type == "cuda"))
+        w_buf, yout = self._g_w, self._g_yout
 
         def body():
             g_out = torch.empty((ne, ip), dtype=torch.bfloat16, device=dev)
@@ -1160,10 +1250,12 @@ class StreamingLLaDA3:
             d_out = torch.empty((ne, hp), dtype=torch.bfloat16, device=dev)
             _quant.gpu_w4_gemv(flat_buf.view(-1), rec_u8, rec_f16, idx_v, g_out,
                                rows=ip, k=hp, group=g, eb=eb,
-                               poff=mo["gate_proj"][0], soff=mo["gate_proj"][1])
+                               poff=mo["gate_proj"][0], soff=mo["gate_proj"][1],
+                               block_k=self._gemv_bk, num_warps=self._gemv_nw)
             _quant.gpu_w4_gemv(flat_buf.view(-1), rec_u8, rec_f16, idx_v, u_out,
                                rows=ip, k=hp, group=g, eb=eb,
-                               poff=mo["up_proj"][0], soff=mo["up_proj"][1])
+                               poff=mo["up_proj"][0], soff=mo["up_proj"][1],
+                               block_k=self._gemv_bk, num_warps=self._gemv_nw)
             gate = F.silu(g_out)
             up = u_out
             if lim is not None:
@@ -1173,8 +1265,15 @@ class StreamingLLaDA3:
             _quant.gpu_w4_gemv(act, rec_u8, rec_f16, idx_v, d_out,
                                rows=hp, k=ip, group=g, eb=eb,
                                poff=mo["down_proj"][0], soff=mo["down_proj"][1],
-                               shared_x=False)
+                               shared_x=False,
+                               block_k=self._gemv_bk, num_warps=self._gemv_nw)
             y_buf.view(ne, hp).copy_(d_out)
+            if fuse_tail:
+                e_sum = (y_buf.view(ne, hp).float() * w_buf.view(ne, 1)).sum(0)
+                e_bf = e_sum.to(torch.bfloat16)
+                if shared is not None:
+                    e_bf = e_bf + shared(flat_buf.view(1, 1, hp)).view(hp)
+                yout.view(hp).copy_(e_bf)
 
         torch.cuda.synchronize()
         side = torch.cuda.Stream()
@@ -1187,9 +1286,37 @@ class StreamingLLaDA3:
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             body()
+        self._expert_graph_fused[layer_idx] = fuse_tail
         return graph
 
-    def _run_expert_graph(self, layer_idx: int, rows: List[int], flat: torch.Tensor, lim) -> None:
+    def _send_g_idx(self, rows: List[int], slot: int = 0) -> None:
+        """Slot index -> expert graph input via a pinned staging buffer (M18a).
+
+        ``_g_idx.copy_(torch.tensor(rows))`` was a pageable H2D copy that forced
+        a stream sync (~0.22 ms/layer host wall).  Pinned CPU tensor + non_blocking
+        H2D is an ordinary async copy on the current stream.  The buffer is reused
+        only after the next layer's ``topk_idx.cpu()`` sync has drained the stream
+        (same lifetime argument as ``_dec_pinned``); ``slot`` keeps the two halves
+        of the opt-in overlap path on separate buffers.
+        """
+        n = len(rows)
+        if not self._use_gidx_pin:
+            self._g_idx[:n].copy_(torch.tensor(rows, dtype=torch.long))
+            return
+        pin = self._g_idx_pin.get(slot)
+        if pin is None:
+            cap = max(n, int(self.config.num_experts_per_tok))
+            pin = torch.empty((cap,), dtype=torch.long, pin_memory=True)
+            self._g_idx_pin[slot] = pin
+        pin[:n].copy_(torch.tensor(rows, dtype=torch.long))
+        self._g_idx[:n].copy_(pin[:n], non_blocking=True)
+
+    def _run_expert_graph(self, layer_idx: int, rows: List[int], flat: torch.Tensor, lim,
+                          weights: Optional[torch.Tensor] = None) -> None:
+        """Replay the layer's expert graph.  When the fused-tail graph is in use
+        (M18a), ``weights`` (topk_weight, [1, k]) is copied into the graph's
+        static weight buffer and the graph writes the combined + shared output
+        to ``self._g_yout``."""
         if self.use_fused_gemv:
             graph = self._expert_graphs.get(layer_idx)
             if graph is None:
@@ -1200,11 +1327,23 @@ class StreamingLLaDA3:
             if graph is None:
                 graph = self._build_expert_graph_torch(lim)
                 self._expert_graphs_torch[lim] = graph
-        self._g_idx.copy_(torch.tensor(rows, dtype=torch.long))
+        prof = getattr(self, "_moe_prof", None)
+        _tg = time.perf_counter() if prof is not None else 0.0
+        self._send_g_idx(rows, 0)
+        if prof is not None:
+            _tg2 = time.perf_counter()
+            prof["g_idx"] += _tg2 - _tg
         if not self.use_fused_gemv:
             torch.index_select(self.arena.slot_view(layer_idx), 0, self._g_idx, out=self._g_stg)
+        if weights is not None and self._expert_graph_fused.get(layer_idx, False):
+            self._g_w.copy_(weights.reshape(-1).to(torch.float32))
         self._g_flat.copy_(flat)
+        if prof is not None:
+            _tg3 = time.perf_counter()
+            prof["g_flat"] += _tg3 - _tg2
         graph.replay()
+        if prof is not None:
+            prof["replay"] += time.perf_counter() - _tg3
 
     def _run_expert_graph_sub(self, layer_idx: int, rows: List[int],
                               flat: torch.Tensor, lim, out_slot: int) -> None:
@@ -1215,7 +1354,7 @@ class StreamingLLaDA3:
         if graph is None:
             graph = self._build_expert_graph(layer_idx, lim, ne=ne, out_slot=out_slot)
             self._expert_graphs_sub[key] = graph
-        self._g_idx[:ne].copy_(torch.tensor(rows, dtype=torch.long))
+        self._send_g_idx(rows, 1 if out_slot else 0)
         self._g_flat.copy_(flat)
         graph.replay()
 
@@ -1677,6 +1816,396 @@ class StreamingLLaDA3:
         self.kda_graph_seconds = time.time() - t0
         return n
 
+    # ---- M18a: MoE aux layer graphs (router gate + shared expert) -------
+    def _capture_aux_graph(self, body):
+        torch.cuda.synchronize()
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            for _ in range(2):
+                body()
+        torch.cuda.current_stream().wait_stream(side)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            body()
+        torch.cuda.synchronize()
+        return graph
+
+    def _make_gate_forward(self, li: int, graph):
+        st = self._gate_g[li]
+        x, idx, w, logits, orig = st["x"], st["idx"], st["w"], st["logits"], st["orig"]
+        H = self.hidden_size
+
+        def fwd(hidden_states, *a, **kw):
+            if (not torch.is_grad_enabled() and isinstance(hidden_states, torch.Tensor)
+                    and hidden_states.is_cuda and hidden_states.dtype == torch.bfloat16
+                    and hidden_states.shape == (1, 1, H)):
+                x.copy_(hidden_states)
+                graph.replay()
+                return idx, w, logits
+            return orig(hidden_states, *a, **kw)
+
+        return fwd
+
+    def _make_se_forward(self, li: int, graph):
+        st = self._se_g[li]
+        x, out, orig = st["x"], st["out"], st["orig"]
+        H = self.hidden_size
+
+        def fwd(hidden_states, *a, **kw):
+            if (not torch.is_grad_enabled() and isinstance(hidden_states, torch.Tensor)
+                    and hidden_states.is_cuda and hidden_states.dtype == torch.bfloat16
+                    and hidden_states.shape == (1, 1, H)):
+                x.copy_(hidden_states)
+                graph.replay()
+                return out
+            return orig(hidden_states, *a, **kw)
+
+        return fwd
+
+    def _build_mlp_aux_graphs(self) -> int:
+        """M18a: capture ``gate(x)`` and ``shared_experts(x)`` per MoE layer.
+
+        Host breakdown before this: gate ~0.23 ms/layer and shared ~0.18 ms/layer
+        of Python launch time for a handful of tiny kernels.  Both are stateless
+        single-token functions, so one graph per layer replaces the dispatch with
+        a replay; the wrapper copies the hidden state into a static buffer and
+        returns static output tensors (stream order makes reuse safe -- the
+        caller's consumer kernels are enqueued before the next layer's replay).
+        ``LLADA3_NO_MLP_AUX_GRAPH=1`` disables.
+        """
+        if (not self.use_mlp_aux_graph or self.device.type != "cuda"
+                or not self.resident_layers):
+            return 0
+        t0 = time.time()
+        n = 0
+        H = self.hidden_size
+        dev = self.device
+        for li, layer in enumerate(self.layers):
+            mlp = layer.mlp
+            gate = getattr(mlp, "gate", None)
+            if gate is not None:
+                try:
+                    if gate.weight.device.type == "cuda":
+                        k = int(gate.top_k)
+                        ne = int(gate.num_experts)
+                        x = torch.zeros((1, 1, H), dtype=torch.bfloat16, device=dev)
+                        idx = torch.zeros((1, k), dtype=torch.long, device=dev)
+                        w = torch.zeros((1, k), dtype=torch.float32, device=dev)
+                        logits = torch.zeros((1, ne), dtype=torch.float32, device=dev)
+                        orig = gate.forward
+
+                        def body(_orig=orig, _x=x, _idx=idx, _w=w, _lg=logits):
+                            o = _orig(_x)
+                            _idx.copy_(o[0])
+                            _w.copy_(o[1])
+                            _lg.copy_(o[2])
+
+                        g = self._capture_aux_graph(body)
+                        x.zero_()
+                        self._gate_g[li] = {"x": x, "idx": idx, "w": w,
+                                            "logits": logits, "orig": orig}
+                        gate.forward = self._make_gate_forward(li, g)
+                        n += 1
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[rt] gate graph disabled for layer {li}: "
+                          f"{type(exc).__name__}: {exc}", file=sys.stderr)
+            se = getattr(mlp, "shared_experts", None)
+            if se is not None:
+                try:
+                    w0 = getattr(se, "gate_proj", None)
+                    if w0 is not None and w0.weight.device.type == "cuda":
+                        x = torch.zeros((1, 1, H), dtype=torch.bfloat16, device=dev)
+                        out = torch.empty((1, 1, H), dtype=torch.bfloat16, device=dev)
+                        orig = se.forward
+
+                        def body(_orig=orig, _x=x, _out=out):
+                            _out.copy_(_orig(_x))
+
+                        g = self._capture_aux_graph(body)
+                        x.zero_()
+                        self._se_g[li] = {"x": x, "out": out, "orig": orig}
+                        se.forward = self._make_se_forward(li, g)
+                        n += 1
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[rt] shared-expert graph disabled for layer {li}: "
+                          f"{type(exc).__name__}: {exc}", file=sys.stderr)
+        self.mlp_aux_graph_seconds = time.time() - t0
+        return n
+
+    def _install_rmsnorm_fastpath(self) -> None:
+        """M18: replace LLaDA3MoeRMSNorm.forward with a single Triton kernel.
+
+        The official forward is ~7 torch ops per call (float cast, pow, mean,
+        add, rsqrt, mul, weight mul, cast) and is called 92x per decode step
+        (2 per layer + 7 kv_a_layernorm + final norm).  Non-bf16 / CPU / odd
+        shapes fall back to the original implementation.
+        """
+        if os.environ.get("LLADA3_NO_RMSNORM_FAST", "0") in ("1", "true", "yes"):
+            return
+        M = import_official(self.meta_dir)
+        cls = M.LLaDA3MoeRMSNorm
+        if getattr(cls, "_m18_fastpath", False):
+            return
+        orig = cls.forward
+
+        def fast(self, hidden_states):
+            w = self.weight
+            if (isinstance(hidden_states, torch.Tensor) and hidden_states.is_cuda
+                    and hidden_states.dtype == torch.bfloat16
+                    and w.is_cuda and w.dtype == torch.bfloat16 and w.is_contiguous()
+                    and hidden_states.numel() > 0
+                    and hidden_states.shape[-1] == w.numel()):
+                x = hidden_states if hidden_states.is_contiguous() else hidden_states.contiguous()
+                try:
+                    out = _quant.gpu_rmsnorm(x, w, float(self.variance_epsilon))
+                    return out.view(hidden_states.shape)
+                except Exception:  # noqa: BLE001
+                    pass
+            return orig(self, hidden_states)
+
+        cls.forward = fast
+        cls._m18_fastpath = True
+
+    # ---- M18b: MLA layer decode graphs -----------------------------------
+    # A single-token MLA decode is ~25 eager ops (q_proj, kv_a, kv_b, RoPE,
+    # KV-cache cat, matmul-softmax-matmul, g_proj gate, dense) whose Python
+    # dispatch + kernel gaps dominate its ~1.1 ms/layer.  We capture the whole
+    # attention forward per layer against a static KV buffer of fixed capacity:
+    #   * the new token is written at ``pos`` (index_copy_ reading a 1-element
+    #     device tensor refreshed before replay),
+    #   * attention runs over the whole capacity with an additive mask that is
+    #     0 for positions <= L and finfo.min beyond (mask refreshed per step),
+    #   * capacity starts at 128 and doubles on demand; growing re-captures the
+    #     layer's graph with the new buffers and copies the valid rows over.
+    # The TrackedCache DynamicLayer for the layer is kept pointing at a *view*
+    # ``K[:, :, :L]`` / ``V[:, :, :L]`` of the static buffers, so snapshots see
+    # the right data; any external tensors (prefill output, restored snapshot,
+    # torch.cat from a multi-token/spec step) are copied into the buffers on the
+    # next single-token call (detected via data_ptr).
+    _MLA_GRAPH_BASE_CAP = 128
+
+    class _MlaGraphFallback(Exception):
+        pass
+
+    def _mla_mask_for(self, cap: int) -> torch.Tensor:
+        m = self._mla_mask_bufs.get(cap)
+        if m is None:
+            m = torch.zeros((1, 1, 1, cap), dtype=torch.bfloat16, device=self.device)
+            self._mla_mask_bufs[cap] = m
+        return m
+
+    def _make_mla_graph_state(self, layer_idx: int, cap: int) -> dict:
+        attn = self.layers[layer_idx].attention
+        dev = self.device
+        H = int(attn.num_heads)
+        qk = int(attn.qk_head_dim)
+        vd = int(attn.v_head_dim)
+        rope = int(attn.qk_rope_head_dim)
+        return {
+            "layer": layer_idx,
+            "cap": cap,
+            "H": H,
+            "qk": qk,
+            "vd": vd,
+            "K": torch.zeros((1, H, cap, qk), dtype=torch.bfloat16, device=dev),
+            "V": torch.zeros((1, H, cap, vd), dtype=torch.bfloat16, device=dev),
+            "pos": torch.zeros((1,), dtype=torch.long, device=dev),
+            "x": torch.zeros((1, 1, self.hidden_size), dtype=torch.bfloat16, device=dev),
+            "out": torch.empty((1, 1, self.hidden_size), dtype=torch.bfloat16, device=dev),
+            "cos": torch.zeros((1, 1, rope), dtype=torch.bfloat16, device=dev),
+            "sin": torch.zeros((1, 1, rope), dtype=torch.bfloat16, device=dev),
+            "graph": None,
+        }
+
+    def _capture_mla_graph(self, layer_idx: int, st: dict) -> None:
+        attn = self.layers[layer_idx].attention
+        M = import_official(self.meta_dir)
+        H, qk, vd = st["H"], st["qk"], st["vd"]
+        nope = int(attn.qk_nope_head_dim)
+        rope = int(attn.qk_rope_head_dim)
+        lat = int(attn.kv_lora_rank)
+        x, K, V, pos, out = st["x"], st["K"], st["V"], st["pos"], st["out"]
+        cos_b, sin_b = st["cos"], st["sin"]
+        mask = self._mla_mask_for(st["cap"])
+        scale = float(attn.scaling)
+        has_gate = attn.g_proj is not None
+
+        def body():
+            h = x
+            q = attn.q_proj(h)
+            q = q.view(1, 1, H, qk).transpose(1, 2)
+            q_pass, q_rot = torch.split(q, [nope, rope], dim=-1)
+            comp = attn.kv_a_proj_with_mqa(h)
+            k_pass, k_rot = torch.split(comp, [lat, rope], dim=-1)
+            k_pass = attn.kv_b_proj(attn.kv_a_layernorm(k_pass)).view(1, 1, H, nope + vd).transpose(1, 2)
+            k_pass, v = torch.split(k_pass, [nope, vd], dim=-1)
+            k_rot = k_rot.view(1, 1, 1, rope)
+            if attn.config.rope_interleave:
+                q_rot, k_rot = M.apply_rotary_pos_emb_interleave(q_rot, k_rot, cos_b, sin_b)
+            else:
+                q_rot, k_rot = M.apply_rotary_pos_emb(q_rot, k_rot, cos_b, sin_b)
+            k_rot = k_rot.expand(*k_pass.shape[:-1], -1)
+            query = torch.cat((q_pass, q_rot), dim=-1)
+            key = torch.cat((k_pass, k_rot), dim=-1)
+            K.index_copy_(2, pos, key)
+            V.index_copy_(2, pos, v)
+            aw = torch.matmul(query, K.transpose(2, 3)) * scale
+            aw = aw + mask
+            aw = torch.nn.functional.softmax(aw, dim=-1, dtype=torch.float32).to(query.dtype)
+            o = torch.matmul(aw, V).transpose(1, 2).contiguous()
+            if has_gate:
+                gate = attn.g_proj(h)
+                gate = torch.sigmoid(gate.float()).type_as(h)
+                if attn.gated_attention_proj_granularity_type == "head_wise":
+                    o = o * gate[:, :, :, None]
+                else:
+                    o = o * gate.view(1, 1, H, vd)
+            o = attn.dense(o.reshape(1, 1, -1))
+            out.copy_(o)
+
+        torch.cuda.synchronize()
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            for _ in range(2):
+                body()
+        torch.cuda.current_stream().wait_stream(side)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            body()
+        torch.cuda.synchronize()
+        st["graph"] = graph
+
+    def _grow_mla_graph(self, li: int, st: dict, L: int, src_k, src_v) -> None:
+        cap = st["cap"]
+        while cap < L + 1:
+            cap *= 2
+        new = self._make_mla_graph_state(li, cap)
+        if L > 0:
+            new["K"][:, :, :L].copy_(src_k)
+            new["V"][:, :, :L].copy_(src_v)
+        self._capture_mla_graph(li, new)
+        old = st.get("graph")
+        st.clear()
+        st.update(new)
+        old = None  # release the previous graph (its buffers were replaced)
+
+    def _install_mla_graph_forward(self, layer_idx: int, st: dict) -> None:
+        from transformers.cache_utils import DynamicLayer
+
+        li = layer_idx
+        orig = self.layers[li].attention.forward
+        st["orig"] = orig
+        H = self.hidden_size
+
+        def fwd(hidden_states, attention_mask=None, position_ids=None,
+                past_key_values=None, use_cache=False, cache_position=None,
+                position_embeddings=None, **kw):
+            ok = (not torch.is_grad_enabled()
+                  and isinstance(hidden_states, torch.Tensor)
+                  and hidden_states.is_cuda and hidden_states.dtype == torch.bfloat16
+                  and hidden_states.shape == (1, 1, H)
+                  and past_key_values is not None
+                  and position_embeddings is not None
+                  and isinstance(getattr(past_key_values, "seen", None), int)
+                  and not kw.get("output_attentions", False)
+                  and getattr(past_key_values, "layers", None) is not None)
+            if ok:
+                L = int(past_key_values.seen)
+                layers = past_key_values.layers
+                while len(layers) <= li:
+                    layers.append(DynamicLayer())
+                ly = layers[li]
+                try:
+                    self._mla_prepare_state(li, st, ly, L, hidden_states, position_embeddings)
+                except self._MlaGraphFallback:
+                    ok = False
+            if ok:
+                st["graph"].replay()
+                k = st["K"][:, :, :L + 1]
+                v = st["V"][:, :, :L + 1]
+                ly.keys = k
+                ly.values = v
+                ly.is_initialized = True
+                ly.dtype = k.dtype
+                ly.device = k.device
+                return st["out"], None, past_key_values
+            return orig(hidden_states, attention_mask=attention_mask,
+                        position_ids=position_ids, past_key_values=past_key_values,
+                        use_cache=use_cache, cache_position=cache_position,
+                        position_embeddings=position_embeddings, **kw)
+
+        self.layers[li].attention.forward = fwd
+
+    def _mla_prepare_state(self, li: int, st: dict, ly, L: int,
+                           hidden_states: torch.Tensor, position_embeddings) -> None:
+        """Validate the cache layer, grow the static buffers if needed, refresh inputs."""
+        H, qk, vd = st["H"], st["qk"], st["vd"]
+        src_k = getattr(ly, "keys", None)
+        src_v = getattr(ly, "values", None)
+        if L > 0:
+            want_k = (1, H, L, qk)
+            want_v = (1, H, L, vd)
+            if not (torch.is_tensor(src_k) and torch.is_tensor(src_v)
+                    and tuple(src_k.shape) == want_k and tuple(src_v.shape) == want_v
+                    and src_k.dtype == torch.bfloat16 and src_v.dtype == torch.bfloat16):
+                raise self._MlaGraphFallback(
+                    f"cache layer {li} mismatch got {getattr(src_k, 'shape', None)}/{getattr(src_v, 'shape', None)}")
+        if L + 1 > st["cap"]:
+            if L > 0 and src_k.data_ptr() == st["K"].data_ptr():
+                self._grow_mla_graph(li, st, L, st["K"][:, :, :L], st["V"][:, :, :L])
+            else:
+                self._grow_mla_graph(li, st, L, src_k, src_v)
+        elif L > 0 and src_k.data_ptr() != st["K"].data_ptr():
+            # external state (prefill tensor / restored snapshot / multi-token cat)
+            st["K"][:, :, :L].copy_(src_k)
+            st["V"][:, :, :L].copy_(src_v)
+        cap = st["cap"]
+        st["pos"].fill_(L)
+        if self._mla_mask_state.get(cap) != L:
+            mask = self._mla_mask_for(cap)
+            if L + 1 < cap:
+                mask[:, :, :, :L + 1].zero_()
+                mask[:, :, :, L + 1:].fill_(torch.finfo(torch.bfloat16).min)
+            else:
+                mask.zero_()
+            self._mla_mask_state[cap] = L
+        st["x"].copy_(hidden_states)
+        st["cos"].copy_(position_embeddings[0])
+        st["sin"].copy_(position_embeddings[1])
+
+    def _build_mla_layer_graphs(self) -> int:
+        if (not self.use_mla_layer_graph or self.device.type != "cuda"
+                or not self.resident_layers):
+            return 0
+        t0 = time.time()
+        M = import_official(self.meta_dir)
+        n = 0
+        for li, layer in enumerate(self.layers):
+            if getattr(layer, "attention_layer_type", "attention") != "attention":
+                continue
+            attn = layer.attention
+            try:
+                if attn.q_proj.weight.device.type != "cuda":
+                    continue
+                if attn.q_lora_rank is not None:
+                    continue  # graph body implements the q_lora_rank=None branch
+                if attn.g_proj is not None and attn.gated_attention_proj_granularity_type != "head_wise":
+                    continue
+                st = self._make_mla_graph_state(li, self._MLA_GRAPH_BASE_CAP)
+                self._capture_mla_graph(li, st)
+                self._install_mla_graph_forward(li, st)
+                self._mla_g[li] = st
+                n += 1
+            except Exception as exc:  # noqa: BLE001
+                print(f"[rt] MLA layer graph disabled for layer {li}: "
+                      f"{type(exc).__name__}: {exc}", file=sys.stderr)
+        self.mla_graph_seconds = time.time() - t0
+        return n
+
     # ---- inference ------------------------------------------------------
     @torch.inference_mode()
     def forward_step(self, input_ids: Optional[torch.Tensor] = None,
@@ -1711,6 +2240,14 @@ class StreamingLLaDA3:
 
     @torch.inference_mode()
     def logits(self, hidden: torch.Tensor) -> torch.Tensor:
+        if (self._lmhead_w8 is not None and hidden.is_cuda
+                and hidden.dtype == torch.bfloat16 and hidden.ndim == 3
+                and hidden.shape[0] == 1 and hidden.shape[1] == 1
+                and hidden.is_contiguous()):
+            out = torch.empty((self.vocab_size,), dtype=torch.bfloat16, device=hidden.device)
+            _quant.gpu_w8_gemv(hidden.view(-1), self._lmhead_w8, self._lmhead_w8_scale,
+                               out=out, block_n=8, block_k=512, num_warps=4)
+            return out.view(1, 1, self.vocab_size)
         return self.lm_head(hidden)
 
     def reset_stats(self) -> None:

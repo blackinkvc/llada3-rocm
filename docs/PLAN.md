@@ -306,6 +306,19 @@ E:\LLaDA3-ROCm\                 # 项目根（不进 git）
     `Trae-CN`→`D:\Trae-CN`；旧 `LLaDA`→`E:\old-llada`；`AI\h3-image`→`E:\h3-image`；
     ComfyUI/zimage 保留 C。代码 HEAD `aa43369`（origin/dev）。
 
+### M18（优化）decode 性能优化 · 第二轮：KDA 之外的瓶颈
+- **状态（2027-01-01）✅**：`m18_host_profile.py` 定位 host 分段（sync 40.3ms、load 51.9ms 为大头）后逐项压缩，
+  默认开：W4 GEMV `block_k=64, num_warps=1`（`LLADA3_GEMV_CFG`，expert_graph 25.2→21.5–22.3ms）、
+  **MLA 7 层整层 decode CUDA Graph**（`LLADA3_NO_MLA_GRAPH=1` 可关，静态 KV cap128 翻倍、additive mask、snapshot 视图，
+  attn_mla 7.79→~5.5–6.0ms）、RMSNorm 单 Triton kernel 快路径（`LLADA3_NO_RMSNORM_FAST=1`）、
+  lm_head int8 行级量化 GEMV（仅 M=1，`LLADA3_NO_LMHEAD_W8=1`，3.67→1.87ms/步；top1 10/10、meanabs 0.011）。
+  决策为 opt-in 默认关（实测否决）：gate/shared 辅助图（`LLADA3_MLP_AUX_GRAPH`，40 层 tour 15.3ms 反而更慢）、
+  g_idx pinned（`LLADA3_GIDX_PIN`）、expert tail 融合（`LLADA3_EXPERT_TAIL_FUSE`）。
+  端到端：200 token **6.43→6.70–6.74 tok/s**；504+128 **7.71→8.33 tok/s**（last50 8.56，TTFT 13.13s，hit 93.3%，
+  0.071 GB/token，gpu_peak 38.62GB，host_peak 14.56GB，7 项 DoD PASS）。等价性：`m15_equiv` token 序列一致
+  （LAST_LOGIT_MAX 24.25）；`m18_mla_equiv` ON/OFF token 一致，prefill logits 逐位一致；`pytest` 73 passed。
+  → `docs/M18_REPORT.md`
+
 ---
 
 ## 6. 风险登记表（v0.2）

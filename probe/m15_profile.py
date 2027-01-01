@@ -76,9 +76,9 @@ def main():
 
         orig_run = rt._run_expert_graph
 
-        def run_graph(layer_idx, rows, flat, lim):
+        def run_graph(layer_idx, rows, flat, lim, *a, **kw):
             e0 = _ev(); e0.record()
-            orig_run(layer_idx, rows, flat, lim)
+            orig_run(layer_idx, rows, flat, lim, *a, **kw)
             e1 = _ev(); e1.record()
             rec.append((layer_idx, "expert_graph", e0, e1))
 
