@@ -124,6 +124,78 @@ def test_draft_from_preview_greedy_and_sampling():
 
 
 # --------------------------------------------------------------------------
+# M11: top_k / top_p filtering in the self-spec sampling path
+# --------------------------------------------------------------------------
+
+
+def test_filter_logits_topk():
+    from llada3_rocm import selfspec as ss
+
+    logits = torch.tensor([[0.0, 3.0, 2.0, 1.0, -5.0]])
+    l = ss._filter_logits(logits, temperature=1.0, top_k=2, top_p=1.0)
+    # only the top-2 logits (indices 1, 2) survive; others are -inf
+    assert l[0, 1] == 3.0 and l[0, 2] == 2.0
+    assert torch.isinf(l[0, 0]) and l[0, 0] < 0
+    assert torch.isinf(l[0, 3]) and l[0, 3] < 0
+    assert torch.isinf(l[0, 4]) and l[0, 4] < 0
+
+
+def test_filter_logits_topp():
+    from llada3_rocm import selfspec as ss
+
+    logits = torch.tensor([[10.0, 1.0, 1.0, 1.0, 1.0]])
+    l = ss._filter_logits(logits, temperature=1.0, top_k=0, top_p=0.5)
+    # top_p=0.5 keeps only the dominant token (index 0); rest -> -inf
+    assert not torch.isinf(l[0, 0])
+    for i in range(1, 5):
+        assert torch.isinf(l[0, i]) and l[0, i] < 0
+
+
+def test_filter_logits_nofilter_identity():
+    from llada3_rocm import selfspec as ss
+
+    logits = torch.randn(3, 8) * 3.0
+    l = ss._filter_logits(logits, temperature=0.7, top_k=0, top_p=1.0)
+    assert torch.allclose(l, logits / 0.7, atol=1e-5)
+
+
+def test_draft_from_preview_topk_sampling():
+    from llada3_rocm import selfspec as ss
+
+    class FakeRT:
+        @staticmethod
+        def logits(h):
+            return h
+
+    h = torch.zeros(1, 2, 5)
+    h[0, 1, 0] = 5.0
+    h[0, 1, 1] = 4.0  # top-2 = {0, 1}
+    gen = torch.Generator(device="cpu").manual_seed(0)
+    ids, q = ss.draft_from_preview(FakeRT(), h, greedy=False, temperature=1.0,
+                                   top_k=2, top_p=1.0, generator=gen)
+    assert ids.tolist() == [0] or ids.tolist() == [1]
+    # q only has mass on {0, 1}
+    assert float(q[0, 0]) > 0 and float(q[0, 1]) > 0
+    assert torch.allclose(q[0, 2:], torch.zeros(3), atol=1e-6)
+    assert torch.allclose(q.sum(-1), torch.ones(1), atol=1e-5)
+
+
+def test_accept_verify_sampling_seeded_reproducible():
+    from llada3_rocm import selfspec as ss
+
+    logits = torch.randn(4, 16)
+    q = torch.softmax(torch.randn(3, 16), dim=-1)
+    d = torch.tensor([3, 1, 7])
+    runs = []
+    for _ in range(2):
+        gen = torch.Generator(device="cpu").manual_seed(42)
+        a, seq = ss.accept_verify(logits, d, q, greedy=False, temperature=0.8,
+                                  top_k=8, top_p=0.9, generator=gen)
+        runs.append((a, seq))
+    assert runs[0] == runs[1]
+
+
+# --------------------------------------------------------------------------
 # KDA recurrence + conv snapshots
 # --------------------------------------------------------------------------
 

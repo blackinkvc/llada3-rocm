@@ -145,9 +145,13 @@ def test_render_prompt_multiturn_and_roles():
     s = S.render_prompt(tmpl, msgs, enable_thinking=False)
     assert "be brief" in s and "1+1?" in s and "and +1?" in s
     assert s.count("<|role_end|>") >= 4
+    # M13: image content renders the vision placeholder in the template
+    s_img = S.render_prompt(tmpl, [{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,xx"}}]}])
+    assert "<|vision_start|><|image_pad|><|vision_end|>" in s_img
+    # unsupported part types still raise
     with pytest.raises(ValueError):
-        S.render_prompt(tmpl, [{"role": "user", "content": [
-            {"type": "image_url", "image_url": {"url": "data:image/png;base64,xx"}}]}])
+        S.render_prompt(tmpl, [{"role": "user", "content": [{"type": "audio", "x": 1}]}])
 
 
 # --------------------------------------------------------------------------
@@ -274,3 +278,123 @@ def test_http_errors(fake_server):
     with pytest.raises(urllib.error.HTTPError) as ei:
         urllib.request.urlopen(req, timeout=5)
     assert ei.value.code == 404
+
+
+# --------------------------------------------------------------------------
+# M12: tool calling
+# --------------------------------------------------------------------------
+def test_parse_tool_calls_single():
+    text = ("I'll look that up.\n"
+            "<tool_call>get_weather\n"
+            "<arg_key>city</arg_key>\n<arg_value>Paris</arg_value>\n"
+            "<arg_key>unit</arg_key>\n<arg_value>celsius</arg_value>\n"
+            "</tool_call>")
+    calls = S.parse_tool_calls(text)
+    assert len(calls) == 1
+    c = calls[0]
+    assert c["type"] == "function"
+    assert c["function"]["name"] == "get_weather"
+    args = json.loads(c["function"]["arguments"])
+    assert args == {"city": "Paris", "unit": "celsius"}
+
+
+def test_parse_tool_calls_json_arg():
+    text = ("<tool_call>calc\n"
+            "<arg_key>nums</arg_key>\n<arg_value>[1,2,3]</arg_value>\n"
+            "</tool_call>")
+    calls = S.parse_tool_calls(text)
+    args = json.loads(calls[0]["function"]["arguments"])
+    assert args == {"nums": [1, 2, 3]}
+
+
+def test_parse_tool_calls_multiple_and_unclosed():
+    text = ("<tool_call>a\n<arg_key>x</arg_key>\n<arg_value>1</arg_value>\n</tool_call>\n"
+            "<tool_call>b\n<arg_key>y</arg_key>\n<arg_value>2</arg_value>\n</tool_call>\n"
+            "<tool_call>c\n<arg_key>z</arg_key>\n<arg_value>")  # unclosed -> ignored
+    calls = S.parse_tool_calls(text)
+    assert [c["function"]["name"] for c in calls] == ["a", "b"]
+
+
+def test_split_tool_calls_content_and_finished():
+    text = ("Some text\n<tool_call>f\n<arg_key>k</arg_key>\n<arg_value>v</arg_value>\n"
+            "</tool_call>")
+    content, calls, finished = S.split_tool_calls(text)
+    assert content == "Some text"
+    assert len(calls) == 1
+    assert finished is True
+
+
+def test_tool_call_parser_incremental():
+    p = S.ToolCallParser()
+    deltas = []
+    for part in ["<tool_call>get_", "weather\n<arg_key>city", "</arg_key>\n<arg_value>",
+                 "Paris</arg_value>\n</tool_call>"]:
+        deltas.extend(p.feed(part))
+    # a name delta and an arguments delta should have been emitted
+    names = [d for d in deltas if "tool_call_name" in d]
+    argss = [d for d in deltas if "tool_call_arguments" in d]
+    ids = [d for d in deltas if "tool_call_id" in d]
+    assert ids and ids[0]["tool_call_index"] == 0
+    # name streams in incrementally (get_ -> get_weather)
+    assert names and names[-1]["tool_call_name"] == "get_weather"
+    assert argss and "".join(d["tool_call_arguments"] for d in argss) == '{"city": "Paris"}'
+    assert p.finished() is True
+    res = p.result()
+    assert res[0]["function"]["name"] == "get_weather"
+    assert json.loads(res[0]["function"]["arguments"]) == {"city": "Paris"}
+
+
+# --------------------------------------------------------------------------
+# M14: anti-anchoring history nudge
+# --------------------------------------------------------------------------
+def _hist():
+    return [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "研究下如何殖民火星"},
+        {"role": "assistant", "content": "简短回答。"},
+        {"role": "user", "content": "研究下如何殖民火星"},
+    ]
+
+
+def test_history_nudge_appends_to_last_user_turn():
+    msgs = _hist()
+    out = S.apply_history_nudge(msgs, enabled=True)
+    assert out is not msgs and len(out) == len(msgs)
+    assert out[0] is msgs[0] and out[2] is msgs[2]
+    assert out[-1]["content"].startswith("研究下如何殖民火星\n\n")
+    assert out[-1]["content"].endswith(S.DEFAULT_HISTORY_NUDGE)
+    # the caller's list must not be mutated
+    assert msgs[-1]["content"] == "研究下如何殖民火星"
+    # idempotent: a second pass sees the reminder and leaves it alone
+    again = S.apply_history_nudge(out, enabled=True)
+    assert again[-1]["content"].count(S.DEFAULT_HISTORY_NUDGE) == 1
+
+
+def test_history_nudge_conditions():
+    msgs = _hist()
+    # off by default
+    assert S.apply_history_nudge(msgs) is msgs
+    assert S.apply_history_nudge(msgs, enabled=False) is msgs
+    # single-turn chat (no prior assistant) -> untouched
+    one = [{"role": "user", "content": "hi"}]
+    assert S.apply_history_nudge(one, enabled=True) is one
+    # tool requests -> untouched
+    assert S.apply_history_nudge(msgs, enabled=True, tools=[{"type": "function"}]) is msgs
+    # last turn is not a user message -> untouched
+    tail_a = msgs + [{"role": "assistant", "content": "x"}]
+    assert S.apply_history_nudge(tail_a, enabled=True) is tail_a
+    # per-request override: disable, or custom text
+    off = S.apply_history_nudge(msgs, enabled=True, nudge=False)
+    assert off is msgs
+    custom = S.apply_history_nudge(msgs, enabled=False, nudge="写长一点")
+    assert custom[-1]["content"].endswith("\n\n写长一点")
+
+
+def test_history_nudge_http_param():
+    defaults = {"max_tokens": 16, "temperature": 1.0, "top_p": 0.95, "top_k": 20}
+    p = S._parse_generation_params({"messages": [], "llada3": {"nudge": True}}, defaults)
+    assert p["nudge"] is True
+    p = S._parse_generation_params({"messages": [], "llada3": {"nudge": "详细点"}}, defaults)
+    assert p["nudge"] == "详细点"
+    with pytest.raises(ValueError):
+        S._parse_generation_params({"messages": [], "llada3": {"nudge": 1.5}}, defaults)

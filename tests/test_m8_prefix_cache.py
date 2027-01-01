@@ -273,3 +273,141 @@ def test_engine_prefix_reuse_selfspec():
     f2 = r2[-1]
     assert f2["type"] == "finish" and f2["cached_tokens"] >= 8
     assert pc.stats["hits"] >= 1
+
+
+# --------------------------------------------------------------------------
+# M10: snapshot storage (cpu / pinned / disk offload)
+# --------------------------------------------------------------------------
+def test_snapshot_offload_cpu():
+    from llada3_rocm.prefix_cache import restore_cache, snapshot_cache
+
+    c = _toy_cache(5)
+    snap = snapshot_cache(c, device="cpu")
+    assert snap["device"] == "cpu"
+    # a plain CPU tensor (not CUDA) stays CPU
+    assert not snap["layers"][0]["keys"].is_cuda
+
+    # restore without an explicit device keeps the snapshot's own device
+    r = restore_cache(snap)
+    assert r.seen == 5
+    assert torch.equal(r.layers[1].keys, torch.arange(4 * 5, dtype=torch.float32).view(1, 2, 5, 2))
+
+
+def test_snapshot_offload_pinned():
+    from llada3_rocm.prefix_cache import restore_cache, snapshot_cache
+
+    c = _toy_cache(5)
+    snap = snapshot_cache(c, device="pinned")
+    assert snap["device"] == "pinned"
+    # pinned memory is a CPU tensor (is_pinned may be False on some systems,
+    # but it must not be on CUDA)
+    assert not snap["layers"][0]["keys"].is_cuda
+    r = restore_cache(snap)
+    assert r.seen == 5
+
+
+def test_prefix_cache_storage_cpu_budget():
+    from llada3_rocm.prefix_cache import PrefixCache
+
+    pc = PrefixCache(max_entries=2, min_prefix=3, storage="cpu")
+    e = pc.save([1, 2, 3, 4, 5], _toy_cache(5))
+    assert e is not None
+    assert e["state"]["device"] == "cpu"
+    assert pc.info()["storage"] == "cpu"
+    r = pc.restore(e)
+    assert r.seen == 5
+    expect = torch.arange(4 * 5, dtype=torch.float32).view(1, 2, 5, 2).to(r.layers[1].keys.device)
+    assert torch.equal(r.layers[1].keys, expect)
+
+
+def test_prefix_cache_storage_disk(tmp_path):
+    from llada3_rocm.prefix_cache import PrefixCache
+
+    pc = PrefixCache(max_entries=2, min_prefix=3, storage="disk",
+                     disk_dir=str(tmp_path))
+    e = pc.save([1, 2, 3, 4, 5], _toy_cache(5))
+    assert e is not None and e["disk_path"]
+    assert pc.info()["storage"] == "disk"
+    assert (tmp_path / f"prefix_{abs(hash(tuple([1, 2, 3, 4, 5]))) & 0x7fffffff:08x}.pt").exists() \
+        or any(tmp_path.glob("prefix_*.pt"))
+    # state is cleared off memory (kept on disk)
+    assert e["state"]["layers"] == []
+    r = pc.restore(e)
+    assert r.seen == 5
+    expect = torch.arange(4 * 5, dtype=torch.float32).view(1, 2, 5, 2).to(r.layers[1].keys.device)
+    assert torch.equal(r.layers[1].keys, expect)
+
+
+def test_prefix_cache_disk_evict_removes_file(tmp_path):
+    from llada3_rocm.prefix_cache import PrefixCache
+
+    pc = PrefixCache(max_entries=1, min_prefix=3, storage="disk",
+                     disk_dir=str(tmp_path))
+    pc.save([1, 2, 3, 4, 5], _toy_cache(5))
+    files_before = list(tmp_path.glob("prefix_*.pt"))
+    assert len(files_before) == 1
+    pc.save([9, 8, 7, 6, 5], _toy_cache(5))  # evicts the first
+    assert len(list(tmp_path.glob("prefix_*.pt"))) == 1
+
+
+# --------------------------------------------------------------------------
+# M9: arbitrary-length prefix reuse via intermediate checkpoints
+# --------------------------------------------------------------------------
+def test_checkpoint_every_saves_intermediate_prefixes():
+    from llada3_rocm.prefix_cache import PrefixCache
+
+    # checkpoint_every=4 with min_prefix=3: a 12-token prompt saved in chunks
+    # of 4 yields checkpoints at lengths 4, 8, 12 (and the final prompt).
+    pc = PrefixCache(max_entries=16, min_prefix=3, checkpoint_every=4)
+    # simulate the chunked prefill helper: save after each 4-token chunk
+    ids = list(range(12))
+    for i in range(4, 13, 4):
+        pc.save(ids[:i], _toy_cache(i))
+    assert pc.stats["saves"] == 3
+    # an intermediate prefix (length 8) is now reusable
+    hit = pc.find(ids[:8] + [100, 101])
+    assert hit is not None and len(hit["tokens"]) == 8
+    # a longer prefix (length 12) is also reusable
+    hit = pc.find(ids + [100, 101])
+    assert hit is not None and len(hit["tokens"]) == 12
+
+
+def test_checkpoint_every_zero_matches_m8():
+    from llada3_rocm.prefix_cache import PrefixCache
+
+    # checkpoint_every=0 preserves the M8 behaviour (only the final prompt)
+    pc = PrefixCache(max_entries=16, min_prefix=3, checkpoint_every=0)
+    assert pc.info()["checkpoint_every"] == 0
+
+
+def test_prefill_checkpointed_chunks():
+    """The engine's checkpointed prefill forwards in chunks and snapshots each."""
+    from llada3_rocm.prefix_cache import PrefixCache
+    from llada3_rocm.server import ChatEngine
+    from llada3_rocm.stream_model import TrackedCache
+
+    class FakeRT:
+        def __init__(self):
+            self.calls = []
+        def forward_step(self, ids, cache):
+            self.calls.append(ids.shape[1])
+            cache.seen += ids.shape[1]
+            return ids, cache
+        def logits(self, h):
+            return h
+
+    rt = FakeRT()
+    pc = PrefixCache(max_entries=16, min_prefix=1, checkpoint_every=4)
+    # a minimal engine instance (no model/tokenizer needed for this path)
+    eng = ChatEngine.__new__(ChatEngine)
+    eng.rt = rt
+    cache = TrackedCache()
+    cache_ids = []
+    suffix = list(range(10))
+    h = eng._prefill_checkpointed(cache, cache_ids, suffix, pc)
+    # 10 tokens in chunks of 4 -> chunks [4,4,2]
+    assert rt.calls == [4, 4, 2]
+    assert cache_ids == suffix
+    # three checkpoints saved (lengths 4, 8, 10)
+    assert pc.stats["saves"] == 3
+    assert pc.has(list(range(4))) and pc.has(list(range(8))) and pc.has(list(range(10)))

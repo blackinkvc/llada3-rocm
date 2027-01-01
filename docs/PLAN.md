@@ -265,8 +265,13 @@ E:\LLaDA3-ROCm\                 # 项目根（不进 git）
   （`/v1/models`、`/v1/chat/completions` 普通/SSE 流式、`reasoning_content` thinking 拆分、stop、top_k/top_p、
   可选 self-spec 引擎；`tests/test_m7_server.py` 13 passed）。42 层实测：启动 ~20s；贪心 "capital of France"→`Paris`
   （冷 6.3s / 暖 1.33s）；thinking 正确分离 reasoning/content；self-spec 暖态 3.9 tok/s tpf 2.5。
-  注：近并列（top-2 gap≈0）时 self-spec 贪心可能与 AR 分叉（数值噪声，非 bug）。**视觉塔未做**（图像输入 400）
+  注：近并列（top-2 gap≈0）时 self-spec 贪心可能与 AR 分叉（数值噪声，非 bug）。
   → `docs/M7_REPORT.md`
+  **视觉塔（M13，2027-01-01）✅**：`src/llada3_rocm/vision.py` 实现 27 层 ViT + merger + linear_proj（bf16，GPU 0.88GB，
+  首次图像请求懒加载 ~1.8s），服务器支持 OpenAI `image_url`（data URL / http / 本地路径）→ 图像预处理 → 视觉编码 →
+  图像 embedding 散射 → 3-D M-RoPE → AR 解码；对拍官方 HF 视觉塔 cos 0.99986（features）/0.99990（投影后）。
+  实测 512×512 红圆+蓝方块图：300 token prompt（256 图像 token）、141 token 回答、45.7s，描述完全正确。
+  → `docs/M13_REPORT.md`
 
 ### M8（后续）多轮前缀状态缓存
 - **状态（2027-01-01）✅**：`src/llada3_rocm/prefix_cache.py`——深拷贝 `TrackedCache` 每层状态（KDA 递推
@@ -275,6 +280,15 @@ E:\LLaDA3-ROCm\                 # 项目根（不进 git）
   找最长完全相等前缀并克隆恢复，只 prefill suffix；每轮 prompt 后与结束各存快照；`usage` 加
   `prompt_tokens_details.cached_tokens`，`/v1/status` 加 `prefix_cache`。42 层多轮实测 TTFT 4.4s→1.5s（~3×），
   4 条快照 380MB；`tests/test_m8_prefix_cache.py` 6 项，回归 35 passed → `docs/M8_REPORT.md`
+
+### M15（优化）decode 性能优化 · 第一轮：KDA 35 层 CUDA Graph
+- **状态（2027-01-01）✅**：`stream_model.py` 为 35 个 KDA 层各捕获单 token decode 图（静态 rec/conv 状态缓冲，
+  replay 前后 copy-in/out；`LLADA3_NO_KDA_GRAPH=1` 可关；capture ~1.9s，图池 +~2.7GB）。等价性：42 层贪心 12 token +
+  前缀快照换绑后 6 token 与 eager 逐 token 完全一致，回归 73 passed。性能：attn_kda 60.95→41.16ms（1.74→1.18ms/层）；
+  504+128 **5.79→7.55 tok/s**（last50 8.01），短 prompt 200 token **5.43→6.28 tok/s**；DoD 仍全 PASS（hit 92.7%、
+  0.078 GB/token、GPU 峰值 38.2GB）。追加 M15c：`_dec_splits` 2→4（miss 读盘并行度，稳态 5.96→6.21 tok/s @150 tok）、
+  最终 504+128 **7.71 tok/s**（last50 8.08）、200 token **6.43 tok/s**；M15b hit/miss 重叠等价但实测略慢，保留 opt-in。
+  已否决：GEMV 内核重写、splits 调参、arena 256 槽（OOM）、GEMV 合并。→ `docs/M15_REPORT.md`
 
 ---
 

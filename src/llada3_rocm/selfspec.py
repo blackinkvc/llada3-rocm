@@ -494,9 +494,36 @@ def commit_verify(cache: TrackedCache, state, k: int) -> None:
 # --------------------------------------------------------------------------
 
 
+def _filter_logits(logits: torch.Tensor, temperature: float, top_k: int,
+                   top_p: float) -> torch.Tensor:
+    """Apply temperature + top_k/top_p to logits, return filtered logits (fp32).
+
+    Mirrors ``server.pick_token``'s filtering so the self-spec proposal and
+    verify distributions use the same support set as AR sampling.  ``-inf``
+    marks the excluded tokens.
+    """
+    l = logits.float() / float(temperature)
+    k = int(top_k or 0)
+    if k > 0:
+        k = min(k, l.shape[-1])
+        thr = torch.topk(l, k, dim=-1).values[..., -1:]
+        l = torch.where(l < thr, torch.full_like(l, float("-inf")), l)
+    if top_p is not None and 0.0 < float(top_p) < 1.0:
+        s, idx = torch.sort(l, dim=-1, descending=True)
+        p = torch.softmax(s, dim=-1)
+        c = torch.cumsum(p, dim=-1)
+        keep = (c - p) < float(top_p)
+        keep[..., 0] = True
+        mask = torch.zeros_like(l, dtype=torch.bool)
+        mask.scatter_(-1, idx, keep)
+        l = torch.where(mask, l, torch.full_like(l, float("-inf")))
+    return l
+
+
 @torch.inference_mode()
 def draft_from_preview(rt: StreamingLLaDA3, hidden: torch.Tensor, greedy: bool = True,
-                       temperature: float = 1.0, generator=None):
+                       temperature: float = 1.0, top_k: int = 0, top_p: float = 1.0,
+                       generator=None):
     """Pick draft candidates for the mask positions (1..W-1) of a preview pass.
 
     Returns ``(draft_ids [W-1] long on device, logits_or_probs [W-1, V] float)``.
@@ -506,7 +533,8 @@ def draft_from_preview(rt: StreamingLLaDA3, hidden: torch.Tensor, greedy: bool =
     logits = rt.logits(hidden[:, 1:, :]).float()[0]  # [W-1, V]
     if greedy:
         return logits.argmax(-1), logits
-    q = torch.softmax(logits / float(temperature), dim=-1)
+    l = _filter_logits(logits, temperature, top_k, top_p)
+    q = torch.softmax(l, dim=-1)
     idx = torch.multinomial(q.cpu(), 1, generator=generator).squeeze(-1).to(logits.device)
     return idx, q.cpu()
 
@@ -514,7 +542,8 @@ def draft_from_preview(rt: StreamingLLaDA3, hidden: torch.Tensor, greedy: bool =
 @torch.inference_mode()
 def accept_verify(logits_v: torch.Tensor, draft_ids: torch.Tensor,
                   q_dist: Optional[torch.Tensor], greedy: bool = True,
-                  temperature: float = 1.0, generator=None):
+                  temperature: float = 1.0, top_k: int = 0, top_p: float = 1.0,
+                  generator=None):
     """Speculative acceptance against the causal verify logits [W, V].
 
     Returns ``(a, seq)`` where ``a`` drafts were accepted and ``seq`` has
@@ -529,7 +558,8 @@ def accept_verify(logits_v: torch.Tensor, draft_ids: torch.Tensor,
         while a < W - 1 and int(d[a]) == int(amax[a]):
             a += 1
         return a, list(d[:a]) + [int(amax[a])]
-    p_all = torch.softmax(logits / float(temperature), dim=-1).cpu()
+    l = _filter_logits(logits, temperature, top_k, top_p)
+    p_all = torch.softmax(l, dim=-1).cpu()
     if q_dist is None:
         q_dist = p_all[:W - 1]
     u = torch.rand(W - 1, generator=generator).tolist()
@@ -558,7 +588,8 @@ def accept_verify(logits_v: torch.Tensor, draft_ids: torch.Tensor,
 @torch.inference_mode()
 def self_spec_generate(rt: StreamingLLaDA3, prompt_ids: Sequence[int],
                        new_tokens: int = 64, width: int = 16, cap: Optional[int] = 16,
-                       greedy: bool = True, temperature: float = 1.0, seed: int = 0):
+                       greedy: bool = True, temperature: float = 1.0, top_k: int = 0,
+                       top_p: float = 1.0, seed: int = 0):
     """Generate ``new_tokens`` tokens with self-speculative decoding.
 
     Invariant: ``cache`` holds all committed tokens before the pending token;
@@ -578,13 +609,15 @@ def self_spec_generate(rt: StreamingLLaDA3, prompt_ids: Sequence[int],
     while len(emitted) < new_tokens:
         ph = preview_forward(rt, cache, pending, width=width, cap=cap)
         draft_ids, q_dist = draft_from_preview(rt, ph, greedy=greedy,
-                                               temperature=temperature, generator=gen)
+                                               temperature=temperature, top_k=top_k,
+                                               top_p=top_p, generator=gen)
         inp = torch.cat([torch.tensor([[pending]], dtype=torch.long, device=draft_ids.device),
                          draft_ids.view(1, -1)], dim=1)
         vh, state = verify_forward(rt, cache, inp, width=width)
         vlogits = rt.logits(vh).float()[0]
         a, seq = accept_verify(vlogits, draft_ids, q_dist, greedy=greedy,
-                               temperature=temperature, generator=gen)
+                               temperature=temperature, top_k=top_k, top_p=top_p,
+                               generator=gen)
         commit_verify(cache, state, 1 + a)
         emitted.extend(int(t) for t in seq)
         pending = int(seq[-1])
