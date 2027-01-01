@@ -15,7 +15,7 @@
 | M2 | 权重键名/布局核对，按 (层, 专家) 读取器 | ✅ 完成（`weights.py` + `inspect_shard.py` + `verify_shards.py`；24 分片 62,683 张量全部校验通过）→ [docs/KEYS.md](docs/KEYS.md) |
 | M3 | 全量 BF16 **router-first** 流式 AR + 云机参考 logits 对拍 | 🟡 42 层全量 BF16 流式 AR 跑通（`' _\nA.Paris\nB.London\n'`，~11.2s/forward，读 114.8GB/11 forward）；层 0–5 与 eager 参考 logits 逐位一致；**待**：路线 C 云机参考 logits → [docs/M3_NOTES.md](docs/M3_NOTES.md) |
 | M4 | W4 g32 流式量化 + 反量化 GEMM | 🟡 40 层 W4 g32 全部量化完成（`C:\LLaDA3-ROCm\q4`，64GB）；`stream_model(q4_dir=)` 已接；单测 `tests/test_quant.py` 过 → 待全量 W4 对比 |
-| M5 | 专家 arena + LRU + 盘后端 分层缓存 | ⚪ 待开始（已定位：非专家仅 5.8GB 可常驻 GPU；每轮只碰 ~4.3k 唯一专家 → 扩 arena 即可近零读盘） |
+| M5 | 专家 arena + LRU + 盘后端 分层缓存 | 🟡 M5a：非专家 5.63GB 常驻 GPU + 每层 64 槽 W4 专家 arena + Triton 反量化 + decode 快路径。42 层 200 token 实测：**1.7–2.1 tok/s（稳态 0.5–0.6s/tok，min 0.27s）**、命中 **71.6%**、**0.31 GB/token**、GPU 37.8GB；待：512-token prefill/TTFT → [docs/M5_NOTES.md](docs/M5_NOTES.md) |
 | M6（可选） | Self-Spec（BD 起草 + TVCE 校正头） | ⚪ 待开始 |
 
 完整计划与验收标准见 **[docs/PLAN.md](docs/PLAN.md)**（v0.2，含 64GB 内存预算、易错点 checklist、风险表）。

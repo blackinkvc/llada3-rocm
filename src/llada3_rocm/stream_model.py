@@ -37,6 +37,7 @@ from typing import Dict, List, Optional
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 try:  # package import
     from .weights import ShardedWeights
@@ -180,9 +181,23 @@ def _stream_moe_forward(self, hidden_states):
             if e not in seen:
                 pool.ensure(li, e)
                 seen.add(e)
-        outs = torch.stack([self.experts[e](flat) for e in order], dim=0)  # [k, 1, h]
+        # inline LLaDA3MoeMLP.forward (skips the nn.Module.__call__ layer for the
+        # 8 experts x 40 layers = 320 calls per token); same ops, same order.
+        exps = self.experts
+        lim = self.expert_swiglu_limit
+        outs = []
+        for e in order:
+            exp = exps[e]
+            gate = F.silu(F.linear(flat, exp.gate_proj.weight))
+            up = F.linear(flat, exp.up_proj.weight)
+            if lim is not None:
+                gate = gate.clamp(max=lim)
+                up = up.clamp(min=-lim, max=lim)
+            outs.append(F.linear(gate * up, exp.down_proj.weight))
+        outs = torch.stack(outs, dim=0)  # [k, 1, h]
         y = (outs.type(topk_weight.dtype) * topk_weight.reshape(k, 1, 1)).sum(dim=0).type(flat.dtype)
         y = y.view(bsz, seq_len, h)
+        pool.trim(li)
     else:
         uniq = np.unique(idx_cpu)
         for e in uniq.tolist():
@@ -196,7 +211,7 @@ def _stream_moe_forward(self, hidden_states):
             y[torch.as_tensor(rows, device=dev), torch.as_tensor(ks, device=dev)] = ye
         y = (y.type(topk_weight.dtype).mul_(topk_weight.unsqueeze(-1)).sum(dim=1)
              .type(flat.dtype).view(bsz, seq_len, h))
-    pool.trim()  # evict only after the experts were consumed
+        pool.trim(li)
     if self.config.num_shared_experts is not None:
         y = y + self.shared_experts(identity)
     return y, (router_logits.view(bsz, seq_len, -1), topk_idx.view(bsz, seq_len, -1))
@@ -246,16 +261,23 @@ class ExpertLRU:
         if self.per_layer_capacity:
             self.by_layer.setdefault(layer_idx, OrderedDict())[e] = None
 
-    def trim(self) -> None:
+    def trim(self, layer_idx: Optional[int] = None) -> None:
         """Evict least-recently-used experts down to the capacity/quota.
 
         Must not run while a forward is still using the experts (a prefill of
         N tokens can touch up to 8N distinct experts); the MoE forward calls
-        this right after ``moe_infer`` consumed them.
+        this right after the experts were consumed.  With a per-layer quota,
+        ``layer_idx`` limits the scan to that layer (the only one that grew).
         """
         if self.per_layer_capacity:
             cap = self.per_layer_capacity
-            for l, d in self.by_layer.items():
+            if layer_idx is not None:
+                pairs = [(layer_idx, self.by_layer.get(layer_idx))]
+            else:
+                pairs = list(self.by_layer.items())
+            for l, d in pairs:
+                if d is None:
+                    continue
                 while len(d) > cap:
                     ex, _ = d.popitem(last=False)
                     self.lru.pop((l, ex), None)
@@ -300,7 +322,16 @@ class StreamingLLaDA3:
         self.sw = ShardedWeights(meta_dir, shard_dir=self.shard_dir)
         self.q4_dir = q4_dir
         self.q4_layout = _quant.load_layout(q4_dir) if q4_dir is not None else None
-        self._q4_fhs: Dict[str, object] = {}
+        self._q4_fhs: Dict[int, object] = {}
+        if self.q4_layout is not None:
+            L = self.q4_layout
+            self.q4_eb = int(L["expert_bytes"])
+            self.q4_group = int(L["group"])
+            self._q4_mats = tuple(
+                (m["name"] + ".weight", m["packed_off"], m["packed_bytes"],
+                 m["scales_off"], m["scales_bytes"], m["rows"], m["cols"])
+                for m in L["matrices"]
+            )
         self._missing_shards = set()
         if shard_names is not None:
             # explicit shard subset (for partial-weight tests)
@@ -339,6 +370,12 @@ class StreamingLLaDA3:
             # M5: all non-expert tensors stay on the device for the whole session
             # (42 layers x ~134MB + dense layers = 5.63GB) -> no per-forward reload.
             self.materialize_nonexperts()
+            # gate.forward does weight.type(torch.float32) on every call; keeping
+            # the router weight in fp32 makes that a no-op (saves a 5MB cast x40/layer-step)
+            for layer in self.layers:
+                if hasattr(layer.mlp, "gate"):
+                    g = layer.mlp.gate
+                    g._parameters["weight"] = nn.Parameter(g.weight.detach().float(), requires_grad=False)
             install_hooks = False
         if install_hooks is None:
             install_hooks = True
@@ -389,29 +426,27 @@ class StreamingLLaDA3:
         (~1.5ms total; unpacking on the CPU was 5.7ms + 6 small H2D copies).
         """
         assert self.q4_dir is not None and self.q4_layout is not None
-        path = _quant.q4_layer_path(self.q4_dir, layer_idx)
-        fh = self._q4_fhs.get(path)
+        fh = self._q4_fhs.get(layer_idx)
         if fh is None:
+            path = _quant.q4_layer_path(self.q4_dir, layer_idx)
             # verify the file upfront: a missing/partial q4 layer should fail loudly
-            expect = self.q4_layout["experts"] * self.q4_layout["expert_bytes"]
+            expect = self.q4_layout["experts"] * self.q4_eb
             if os.path.getsize(path) != expect:
                 raise IOError(f"{path}: size {os.path.getsize(path)} != {expect}")
             fh = open(path, "rb")
-            self._q4_fhs[path] = fh
-        eb = self.q4_layout["expert_bytes"]
+            self._q4_fhs[layer_idx] = fh
+        eb = self.q4_eb
         fh.seek(e * eb)
         rec = fh.read(eb)
         if len(rec) != eb:
-            raise IOError(f"{path}: short read for expert {e}")
+            raise IOError(f"short read for layer {layer_idx} expert {e}")
         raw = torch.frombuffer(rec, dtype=torch.uint8).to(self.device)
-        layout = self.q4_layout
-        g = layout["group"]
+        g = self.q4_group
         sd = {}
-        for m in layout["matrices"]:
-            rows, cols = m["rows"], m["cols"]
-            packed = raw[m["packed_off"]:m["packed_off"] + m["packed_bytes"]].view(rows, cols // 2)
-            scales = raw[m["scales_off"]:m["scales_off"] + m["scales_bytes"]].view(torch.float16).reshape(rows, cols // g)
-            sd[f"{m['name']}.weight"] = _quant.unpack_matrix(packed, scales, g, dtype=torch.bfloat16)
+        for name, poff, pbytes, soff, sbytes, rows, cols in self._q4_mats:
+            packed = raw[poff:poff + pbytes].view(rows, cols // 2)
+            scales = raw[soff:soff + sbytes].view(torch.float16).reshape(rows, cols // g)
+            sd[name] = _quant.gpu_unpack_g32(packed, scales, g)
         mod = self.layers[layer_idx].mlp.experts[e]
         res = mod.load_state_dict(sd, strict=False, assign=True)
         if res.missing_keys or res.unexpected_keys:

@@ -58,6 +58,54 @@ def unpack_matrix(packed: torch.Tensor, scales: torch.Tensor, group: int = GROUP
 
 
 # --------------------------------------------------------------------------
+# Triton fused unpack (optional; gfx1151 via triton-windows)
+# --------------------------------------------------------------------------
+_TRITON_KERNELS = None
+
+
+def _get_triton_kernels():
+    global _TRITON_KERNELS
+    if _TRITON_KERNELS is None:
+        import triton
+        import triton.language as tl
+
+        @triton.jit
+        def _unpack_g32_kernel(packed_ptr, scales_ptr, out_ptr, C, n_groups, BLOCK: tl.constexpr):
+            row = tl.program_id(0)
+            cb = tl.program_id(1)
+            cols = cb * BLOCK + tl.arange(0, BLOCK)
+            mask = cols < C
+            byte = tl.load(packed_ptr + row * (C // 2) + cols // 2, mask=mask)
+            nib = tl.where(cols % 2 == 0, byte & 0x0F, (byte >> 4) & 0x0F).to(tl.int32)
+            q = tl.where(nib > 7, nib - 16, nib).to(tl.float32)
+            sc = tl.load(scales_ptr + row * n_groups + cols // 32, mask=mask).to(tl.float32)
+            tl.store(out_ptr + row * C + cols, (q * sc).to(tl.bfloat16), mask=mask)
+
+        _TRITON_KERNELS = (triton, _unpack_g32_kernel)
+    return _TRITON_KERNELS
+
+
+def gpu_unpack_g32(packed: torch.Tensor, scales: torch.Tensor, group: int = GROUP,
+                   out: Optional[torch.Tensor] = None) -> torch.Tensor:
+    """Fused GPU unpack: packed [rows, cols/2] uint8 + scales [rows, cols/g] fp16 -> bf16 [rows, cols].
+
+    Requires contiguous inputs on a CUDA/ROCm device.  Falls back to
+    :func:`unpack_matrix` when Triton is unavailable.
+    """
+    rows, half = packed.shape
+    cols = half * 2
+    if out is None:
+        out = torch.empty((rows, cols), dtype=torch.bfloat16, device=packed.device)
+    try:
+        triton, kernel = _get_triton_kernels()
+    except Exception:  # noqa: BLE001
+        return unpack_matrix(packed, scales, group, dtype=torch.bfloat16)
+    grid = (rows, triton.cdiv(cols, 512))
+    kernel[grid](packed, scales, out, cols, cols // group, BLOCK=512)
+    return out
+
+
+# --------------------------------------------------------------------------
 # layout (bytes offsets) for one expert record
 # --------------------------------------------------------------------------
 def make_layout(hidden: int = 2560, inter: int = 768, group: int = GROUP,

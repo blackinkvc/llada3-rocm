@@ -1,0 +1,110 @@
+"""M5 integration tests: resident non-expert layers + per-layer-quota W4 expert arena.
+
+- resident vs streaming: on the same W4 weights (q4_dir) the two runtimes must
+  produce bit-identical logits / tokens (only the cache policy differs).
+- per-layer quota: with quota < 8 (experts used per layer per decode step), the
+  LRU must evict back to meta but the logits must stay identical to a big quota.
+- Triton g32 unpack must match the torch reference exactly.
+"""
+import os
+import sys
+
+import pytest
+
+torch = pytest.importorskip("torch")
+pytest.importorskip("transformers")
+pytest.importorskip("numpy")
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "src"))
+
+SHARD_DIR = os.environ.get("LLADA3_SHARD_DIR", r"E:/LLaDA3-ROCm/weights/hf_bf16")
+Q4_DIR = os.environ.get("LLADA3_Q4_DIR", r"C:/LLaDA3-ROCm/q4")
+PROMPT_IDS = [678, 7706, 300, 11406, 341]  # "The capital of France is"
+
+
+def _have_q4(*layers):
+    return torch.cuda.is_available() and all(
+        os.path.exists(os.path.join(Q4_DIR, f"layer_{L:02d}.q4")) for L in layers
+    )
+
+
+def _logits_equal(a_list, b_list):
+    worst = 0.0
+    for sa, sb in zip(a_list, b_list):
+        assert sa.shape == sb.shape
+        worst = max(worst, float((sa.float() - sb.float()).abs().max()))
+    return worst
+
+
+@pytest.mark.skipif(not _have_q4(2), reason="q4 layer 2 not quantized / no GPU")
+def test_resident_q4_matches_streaming_q4():
+    from llada3_rocm.stream_model import StreamingLLaDA3, greedy_generate
+
+    # streaming: reload non-experts every forward, global LRU of 16 experts
+    rt_s = StreamingLLaDA3(
+        shard_dir=SHARD_DIR, layer_limit=3, q4_dir=Q4_DIR,
+        expert_cache=16, release_after_layer=True, patch_moe=True,
+    )
+    out_s, logits_s, _ = greedy_generate(rt_s, PROMPT_IDS, new_tokens=3)
+    assert rt_s.stats.layer_loads == 3 * 4  # 4 forwards
+    del rt_s
+    torch.cuda.empty_cache()
+
+    # resident: all non-experts loaded once, per-layer quota 12
+    rt_r = StreamingLLaDA3(
+        shard_dir=SHARD_DIR, layer_limit=3, q4_dir=Q4_DIR,
+        per_layer_cache=12, expert_cache=48, resident_layers=True,
+    )
+    out_r, logits_r, _ = greedy_generate(rt_r, PROMPT_IDS, new_tokens=3)
+
+    assert out_s == out_r
+    assert _logits_equal(logits_s, logits_r) == 0.0
+    snap = rt_r.stats.snapshot()
+    assert snap["layer_loads"] == 3  # only at init
+    assert snap["layer_releases"] == 0
+    assert snap["expert_hits"] > 0
+    assert snap["hit_rate"] > 0.0
+    assert snap["gpu_alloc_gb"] == snap["gpu_alloc_gb"]  # present
+
+
+@pytest.mark.skipif(not _have_q4(2), reason="q4 layer 2 not quantized / no GPU")
+def test_per_layer_quota_evicts_but_is_exact():
+    from llada3_rocm.stream_model import StreamingLLaDA3, greedy_generate
+
+    kw = dict(shard_dir=SHARD_DIR, layer_limit=3, q4_dir=Q4_DIR, resident_layers=True)
+    rt_small = StreamingLLaDA3(per_layer_cache=4, expert_cache=16, **kw)
+    out_a, logits_a, _ = greedy_generate(rt_small, PROMPT_IDS, new_tokens=3)
+    by_layer = rt_small.pool.by_layer
+    assert all(len(d) <= 4 for d in by_layer.values())
+    assert max(len(d) for d in by_layer.values()) == 4
+    snap = rt_small.stats.snapshot()
+    assert snap["expert_misses"] > 0
+    del rt_small
+    torch.cuda.empty_cache()
+
+    rt_big = StreamingLLaDA3(per_layer_cache=128, expert_cache=512, **kw)
+    out_b, logits_b, _ = greedy_generate(rt_big, PROMPT_IDS, new_tokens=3)
+
+    assert out_a == out_b
+    assert _logits_equal(logits_a, logits_b) == 0.0
+    # quota=4 per layer forces the eviction loop on a 5-token prefill
+    # (up to 40 distinct experts per layer), yet the output is unchanged.
+    snap_big = rt_big.stats.snapshot()
+    assert snap_big["hit_rate"] >= snap["hit_rate"]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="no GPU")
+def test_triton_unpack_matches_reference():
+    from llada3_rocm.quant import gpu_unpack_g32, unpack_matrix
+
+    rows, cols = 768, 2560
+    g = torch.Generator(device="cpu").manual_seed(0)
+    w = torch.randn(rows, cols, generator=g, dtype=torch.float32) * 0.1
+    from llada3_rocm.quant import pack_matrix
+
+    packed, scales = pack_matrix(w)
+    ref = unpack_matrix(packed, scales, 32, dtype=torch.bfloat16)
+    out = gpu_unpack_g32(packed.cuda(), scales.cuda())
+    assert out.shape == ref.shape and out.dtype == torch.bfloat16
+    assert torch.equal(out.cpu(), ref)
