@@ -111,3 +111,17 @@ that requires basic geographical knowledge. The correct answer is Paris.\n
 - 单测新增 `test_batched_decode_load_is_bit_identical`（逐 4 步 decode，开关对比位一致）。
 - 剩余：387ms = miss（~100/步 × ~1.2ms）+ attention/其它 ~217ms；再提速需压 attention/gate
   调度（~40 次/步同步 + 2000+ 小 kernel）或 W4 packed arena（同显存 4× 槽位）。
+
+## 7. M5d：验收闭环（长上下文 + 正确性证据 + 权重校验，2027-01-01）
+
+- **验收脚本** `probe/m5_accept.py`（504-token prompt → 128 token，一条命令产出 DoD 全部指标 + JSON）：
+  TTFT **16.05s**、decode **312.6ms = 3.20 tok/s**（末 50 步 3.31）、hit **69.0%**、**0.329 GB/token**、
+  GPU 峰值 **38.1GB**、主机峰值 **9.22GB**、最终上下文 632 token 连续生成不崩（输出连贯）。
+  报告：`docs/M5_REPORT.md`；日志 `C:/LLaDA3-ROCm/m5_accept.{log,json}`。
+- **正确性证据** `probe/m5_vs_bf16.py`：W4 常驻 vs 官方 BF16 流式（42 层，teacher forcing 同序列 12 位置）：
+  top-1 一致 **11/12（92%）**，仅 pos0 不同（`.` vs ` _`），KL 均值 **0.0227**，logits 最大差 1.3–3.0；
+  BF16 流式 12 token 读 124.2GB / 142.4s（对照 W4 0.31GB/token）。
+- **权重校验** `probe/verify_weights.py`：
+  - `content`：8 个随机 (layer, expert) q4 反量化 vs 官方 BF16 相对 L2 误差 0.0971–0.0977（符合 W4 g32 预期）；
+  - `build`/`check`：`C:/LLaDA3-ROCm/weights_manifest.json` = 40 个 q4 文件全量 SHA-256（67.9GB，65s）
+    + 24 个 BF16 分片大小与头/中/尾 3×1MB 块哈希；`check --fast` 通过。E: 盘内容变化可被发现。
