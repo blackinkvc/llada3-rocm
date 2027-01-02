@@ -74,82 +74,85 @@
 
 ## 4. 详细任务分解（WBS）
 
+> **模型加载口径**：`整模型 37GB` = GPU alloc ~36.7GB（peak ~37.2GB）+ host ~11.4GB；同一时间只能有一个进程驻留整模型（跑之前先停 18080 服务）。
+> 标 `—` 的任务不占显存/不加载模型，可在服务运行时做；标 `微基准` 的只需合成张量（<0.5GB）。
+
 ### M20 基线与测量（1–2 天，低风险，先做）
 
-| ID | 任务 | 落点 | 验收 |
-|---|---|---|---|
-| M20.1 | **统一 timeline 剖析**：`probe/m20_timeline.py`——逐层打印 host 段（attn 前/后、gate launch、topk sync、submit、wait、arena copy、replay、shared、mlp 尾）与 GPU event，40 层对齐输出 CSV/JSON；重测 M19 现状（含 KDA W8、asym、MLA 图、expert 图） | 复用 `m18_host_profile.py` 的 hook 位置（`_stream_moe_forward`、`_run_expert_graph`、`_spec_moe_layer`） | `m20_timeline.json`：40 层分项 ms + 一步总账，和 wall 闭合（误差 <3ms）；给出「同步/等待/发射/Python」四类汇总 |
-| M20.2 | **基准规范脚本**：`probe/m20_bench.py --ids <ref> --repeats 3` 跑固定流 3 次取 median，打印方差（不依赖单次数字） | 包装 `m19_fixed_ab.py` | 输出 `{median, min, max, tok/s, hit}`；把「单次结果不算数」写入流程 |
-| M20.3 | **质量基线**：新 q4(asym) + W8 跑 M17 18 题（`_eval/` 现有题集），并做 **sym(q4_sym_m18) vs asym 的 A/B**；再扩 20–30 题（MMLU 子集/代码/数学各 5–10 题）存成 `tests/eval` 可重复跑 | `_eval/` 脚本 + `docs/M20_QUALITY.md` | 两版量化得分对比表；**决策门**：asym 若在 18 题上无得分提升且无 perplexity 优势，则考虑回退 sym（省 2GB、少加载一条 zp 路径） |
-| M20.4 | **路由统计与专家画像**：`probe/m20_router_stats.py`——在 gate 挂统计钩子，跑校准集（M17 18 题 + 2 篇长文 + 中英/代码/数学样例，合计 ≥128 条、≤1024 token/条）；产出：每层专家频次、`coverage@K`（K=170/208/256/320）、专家×领域表、超高频「超级专家」Top-20、**每个 prompt 的 prefill 专家并集大小分布** | 只读 gate 权重（0.1GB），重申不写权重 | JSON + 摘要表；关键数字：`coverage@208/256`、prefill 并集 ≤208 的 prompt 占比（M22.2/M23.1 的决策依据） |
-| M20.5 | **启动/配置整理**：统计 init 22–25s 的构成（权重读盘/量化/图捕获/Triton JIT）；把散落的 env 开关收敛成 `RuntimeConfig` 表（保持 env 兼容） | `stream_model.py`、`docs/KEYS.md` | init 分项表；若 JIT 缓存可持久化再省几秒 |
-| M20.6 | **清理**：确认新格式稳定后删 `C:/LLaDA3-ROCm/q4_sym_m18`（64GB，需 M20.3 完成后）；git tag `m19-baseline` | — | 磁盘回收；tag 可复现 |
+| ID | 任务 | 落点 | 验收 | 需载入模型 |
+|---|---|---|---|---|
+| M20.1 | **统一 timeline 剖析**：`probe/m20_timeline.py`——逐层打印 host 段（attn 前/后、gate launch、topk sync、submit、wait、arena copy、replay、shared、mlp 尾）与 GPU event，40 层对齐输出 CSV/JSON；重测 M19 现状（含 KDA W8、asym、MLA 图、expert 图） | 复用 `m18_host_profile.py` 的 hook 位置（`_stream_moe_forward`、`_run_expert_graph`、`_spec_moe_layer`） | `m20_timeline.json`：40 层分项 ms + 一步总账，和 wall 闭合（误差 <3ms）；给出「同步/等待/发射/Python」四类汇总 | 整模型 37GB |
+| M20.2 | **基准规范脚本**：`probe/m20_bench.py --ids <ref> --repeats 3` 跑固定流 3 次取 median，打印方差（不依赖单次数字） | 包装 `m19_fixed_ab.py` | 输出 `{median, min, max, tok/s, hit}`；把「单次结果不算数」写入流程 | 整模型 37GB |
+| M20.3 | **质量基线**：新 q4(asym) + W8 跑 M17 18 题（`_eval/` 现有题集），并做 **sym(q4_sym_m18) vs asym 的 A/B**；再扩 20–30 题（MMLU 子集/代码/数学各 5–10 题）存成 `tests/eval` 可重复跑 | `_eval/` 脚本 + `docs/M20_QUALITY.md` | 两版量化得分对比表；**决策门**：asym 若在 18 题上无得分提升且无 perplexity 优势，则考虑回退 sym（省 2GB、少加载一条 zp 路径） | 整模型 37GB |
+| M20.4 | **路由统计与专家画像**：`probe/m20_router_stats.py`——在 gate 挂统计钩子，跑校准集（M17 18 题 + 2 篇长文 + 中英/代码/数学样例，合计 ≥128 条、≤1024 token/条）；产出：每层专家频次、`coverage@K`（K=170/208/256/320）、专家×领域表、超高频「超级专家」Top-20、**每个 prompt 的 prefill 专家并集大小分布** | 只读 gate 权重（0.1GB），重申不写权重 | JSON + 摘要表；关键数字：`coverage@208/256`、prefill 并集 ≤208 的 prompt 占比（M22.2/M23.1 的决策依据） | 整模型 37GB |
+| M20.5 | **启动/配置整理**：统计 init 22–25s 的构成（权重读盘/量化/图捕获/Triton JIT）；把散落的 env 开关收敛成 `RuntimeConfig` 表（保持 env 兼容） | `stream_model.py`、`docs/KEYS.md` | init 分项表；若 JIT 缓存可持久化再省几秒 | 整模型 37GB（测 init） |
+| M20.6 | **清理**：确认新格式稳定后删 `C:/LLaDA3-ROCm/q4_sym_m18`（64GB，需 M20.3 完成后）；git tag `m19-baseline` | — | 磁盘回收；tag 可复现 | —（磁盘/git） |
 
 ### M21 prefill / TTFT（1–2 天，与 M22 并行可做）
 
-| ID | 任务 | 落点 | 验收 |
-|---|---|---|---|
-| M21.1 | **prefill 时间线**：拆 11.37s：读盘（专家 major 读了多少 GB）、expert MLP（M=504 GEMV 还是 GEMM？）、KDA/MLA prefill、embedding/lm_head | `probe/m21_prefill_profile.py` | 分项表，找最大头 |
-| M21.2 | **prefill expert 计算**：`_prefill_moe_layer` 现在每专家逐 token 走 `gpu_w4_gemv`？改为按专家聚合后的小 GEMM / bf16 dequant + `F.linear`，并按 expert-major 只读一遍盘 | `stream_model.py::_prefill_moe_layer` | prefill 秒数下降；`m15_equiv` prefill logits 一致（或记录差异） |
-| M21.3 | **prefill 并行读**：一次 prefill 需要的专家数（每层 top-8×504 并集，通常几百个）→ 合并批量提交、按层流水（读到第 L 层专家时 GPU 在算第 L-1 层） | `_prefill_moe_layer`、`ThreadedReader` | 读盘等待与计算重叠率提升；prefill 目标 11.4s → **6–8s** |
-| M21.4 | **多轮前缀缓存联动**：multi-turn 已走 prefix cache，检查 prefill 增量路径是否复用（避免全量重算）与命中率统计 | `prefix_cache.py`、`server.py` | 二轮请求 TTFT 数字 |
+| ID | 任务 | 落点 | 验收 | 需载入模型 |
+|---|---|---|---|---|
+| M21.1 | **prefill 时间线**：拆 11.37s：读盘（专家 major 读了多少 GB）、expert MLP（M=504 GEMV 还是 GEMM？）、KDA/MLA prefill、embedding/lm_head | `probe/m21_prefill_profile.py` | 分项表，找最大头 | 整模型 37GB |
+| M21.2 | **prefill expert 计算**：`_prefill_moe_layer` 现在每专家逐 token 走 `gpu_w4_gemv`？改为按专家聚合后的小 GEMM / bf16 dequant + `F.linear`，并按 expert-major 只读一遍盘 | `stream_model.py::_prefill_moe_layer` | prefill 秒数下降；`m15_equiv` prefill logits 一致（或记录差异） | 整模型 37GB |
+| M21.3 | **prefill 并行读**：一次 prefill 需要的专家数（每层 top-8×504 并集，通常几百个）→ 合并批量提交、按层流水（读到第 L 层专家时 GPU 在算第 L-1 层） | `_prefill_moe_layer`、`ThreadedReader` | 读盘等待与计算重叠率提升；prefill 目标 11.4s → **6–8s** | 整模型 37GB |
+| M21.4 | **多轮前缀缓存联动**：multi-turn 已走 prefix cache，检查 prefill 增量路径是否复用（避免全量重算）与命中率统计 | `prefix_cache.py`、`server.py` | 二轮请求 TTFT 数字 | 整模型 37GB（server） |
 
 ### M22 驻留、显存与自适应路由（2–3 天）
 
-| ID | 任务 | 落点 | 验收 |
-|---|---|---|---|
-| M22.1 | **非专家减重**：dense L0–1（2 层 MLP）与 40 个 shared expert 从 bf16 → int8 行级（复用 `quantize_w8_rowwise` + W8 GEMM/GEMV）；先量出它们实际占用 | `stream_model.py::_install_*`、`quant.py` | 释放 ≥1GB（约 +7 槽/层）；`m15_equiv` token 一致 |
-| M22.2 | **prompt 自适应驻留**：prefill 结束后按该 prompt 的专家频次（而非纯 LRU 时间序）填满各层槽；miss 时只在「弹性槽」内 LRU 淘汰，「固定集」不顶出 | `arena.commit_prefill`、`_stream_moe_forward` 的 LRU 逻辑 | `m20_bench` 固定流 A/B：hit ↑、ms ↓；token 逐位一致 |
-| M22.3 | **arena 扩容 208 → 256 槽**（+6.5GB）：需 peak alloc ≤ 44GB（留 ~3GB 余量）；压测 `m5_accept` 全流程 peak | `arena` 初始化、`probe/m5_accept.py --arena 256` | 7 项 DoD 中 peak 仍 PASS；hit 与 GB/token 对比 208 槽 |
-| M22.4 | **（评估）288 槽**：若 M22.1 省出空间且 peak ≤ 44GB 再试；否则记录上限 | 同上 | 同上 |
+| ID | 任务 | 落点 | 验收 | 需载入模型 |
+|---|---|---|---|---|
+| M22.1 | **非专家减重**：dense L0–1（2 层 MLP）与 40 个 shared expert 从 bf16 → int8 行级（复用 `quantize_w8_rowwise` + W8 GEMM/GEMV）；先量出它们实际占用 | `stream_model.py::_install_*`、`quant.py` | 释放 ≥1GB（约 +7 槽/层）；`m15_equiv` token 一致 | 整模型 37GB（init 量化） |
+| M22.2 | **prompt 自适应驻留**：prefill 结束后按该 prompt 的专家频次（而非纯 LRU 时间序）填满各层槽；miss 时只在「弹性槽」内 LRU 淘汰，「固定集」不顶出 | `arena.commit_prefill`、`_stream_moe_forward` 的 LRU 逻辑 | `m20_bench` 固定流 A/B：hit ↑、ms ↓；token 逐位一致 | 整模型 37GB |
+| M22.3 | **arena 扩容 208 → 256 槽**（+6.5GB）：需 peak alloc ≤ 44GB（留 ~3GB 余量）；压测 `m5_accept` 全流程 peak | `arena` 初始化、`probe/m5_accept.py --arena 256` | 7 项 DoD 中 peak 仍 PASS；hit 与 GB/token 对比 208 槽 | 整模型 ~43–44GB（+6.5GB） |
+| M22.4 | **（评估）288 槽**：若 M22.1 省出空间且 peak ≤ 44GB 再试；否则记录上限 | 同上 | 同上 | 整模型 ~43–44GB |
 
 ### M23 单 token 整步 HIP Graph（核心，4–6 天）
 
-| ID | 任务 | 说明 | 验收 |
-|---|---|---|---|
-| M23.0 | **设计定稿**（写入 `docs/M23_DESIGN.md`） | 目标：一步 decode = **1 次 graph replay**。需要把 39 个 MoE layer body、35 个 KDA body、7 个 MLA body、embedding、最终 norm、lm_head W8 全部内联进同一张图（嵌套 replay 不能进 capture）；所有状态（KDA conv/recurrent state、MLA KV 静态缓冲、位置、mask、残差）必须是静态 buffer，图外只做：H2D input_id、pos 更新、replay、D2H logits/argmax 或 GPU argmax | 设计评审：列出全部动态点（位置、mask、cache 长度增长、grow 路径）及处理方式 |
-| M23.1 | **miss 处理策略**（二选一/组合）：(a) prompt 自适应驻留使单步 8×40 全命中概率→接近 1；(b) **图内零权重占位**：GPU 侧 per-layer slot 表 `expert→slot`，未驻留专家指向哑槽、权重置 0，图照算；图末尾 D2H 一个 miss 标志（或直接看 argmax 同步顺带），若有 miss → 该步整步走现有 eager 慢路径重算并替换输出 | (b) 是通用兜底，(a) 决定快路径占比 | 命中率 vs 回退率统计（目标回退 <5% 步数）；回退时 token 必须与慢路径完全一致 |
-| M23.2 | **layer body 重构**：把 KDA/MLA/expert/shared/norm 的 decode 计算抽成 `body(x_static, state_static)` 纯函数（现有 `_capture_kda_graph` / `_capture_mla_graph` / `_build_expert_graph` 的 `body()` 可复用/合并）；eager 路径改为调用同一 body | `stream_model.py` 新增 `decode_step_body`；保持旧 per-layer 图开关可回退 | 重构后未捕获时 eager 与旧实现 bit 级一致（`m15_equiv` + `m18_mla_equiv`） |
-| M23.3 | **静态 KV/位置管理**：MLA 图已有 grow 机制；整步图需支持「上下文增长 → 重捕获」或固定 cap（如 4096）内不重捕获；KDA state 固定 | 复用 `_grow_mla_graph` 思路 | 128→2048 token 全程正确；grow 后重捕获耗时记录 |
-| M23.4 | **捕获与回退**：`torch.cuda.graph` 捕获整步（注意 M19 教训：捕获期不能有 grad-相关回退/不能有同步/不能有动态 host 分支）；失败时自动回落 per-layer 路径 | `stream_model.py` | 捕获成功日志；replay 到输出与 eager 差 ≤1ulp（`test_*_within_ulp` 风格） |
-| M23.5 | **基准与调优**：fixed-token A/B；观察 GPU 队列饱和后 kernel 时间是否从「host 受限」变回「计算受限」→ 决定下一步是 kernel（M26）还是 I/O（M24） | `m20_bench.py` | **目标 13–15 tok/s**；m20_timeline 中 host 项（sync/replay/调度）应降至个位数 ms |
+| ID | 任务 | 说明 | 验收 | 需载入模型 |
+|---|---|---|---|---|
+| M23.0 | **设计定稿**（写入 `docs/M23_DESIGN.md`） | 目标：一步 decode = **1 次 graph replay**。需要把 39 个 MoE layer body、35 个 KDA body、7 个 MLA body、embedding、最终 norm、lm_head W8 全部内联进同一张图（嵌套 replay 不能进 capture）；所有状态（KDA conv/recurrent state、MLA KV 静态缓冲、位置、mask、残差）必须是静态 buffer，图外只做：H2D input_id、pos 更新、replay、D2H logits/argmax 或 GPU argmax | 设计评审：列出全部动态点（位置、mask、cache 长度增长、grow 路径）及处理方式 | —（设计文档/读代码） |
+| M23.1 | **miss 处理策略**（二选一/组合）：(a) prompt 自适应驻留使单步 8×40 全命中概率→接近 1；(b) **图内零权重占位**：GPU 侧 per-layer slot 表 `expert→slot`，未驻留专家指向哑槽、权重置 0，图照算；图末尾 D2H 一个 miss 标志（或直接看 argmax 同步顺带），若有 miss → 该步整步走现有 eager 慢路径重算并替换输出 | (b) 是通用兜底，(a) 决定快路径占比 | 命中率 vs 回退率统计（目标回退 <5% 步数）；回退时 token 必须与慢路径完全一致 | 整模型 37GB |
+| M23.2 | **layer body 重构**：把 KDA/MLA/expert/shared/norm 的 decode 计算抽成 `body(x_static, state_static)` 纯函数（现有 `_capture_kda_graph` / `_capture_mla_graph` / `_build_expert_graph` 的 `body()` 可复用/合并）；eager 路径改为调用同一 body | `stream_model.py` 新增 `decode_step_body`；保持旧 per-layer 图开关可回退 | 重构后未捕获时 eager 与旧实现 bit 级一致（`m15_equiv` + `m18_mla_equiv`） | 整模型 37GB |
+| M23.3 | **静态 KV/位置管理**：MLA 图已有 grow 机制；整步图需支持「上下文增长 → 重捕获」或固定 cap（如 4096）内不重捕获；KDA state 固定 | 复用 `_grow_mla_graph` 思路 | 128→2048 token 全程正确；grow 后重捕获耗时记录 | 整模型 37GB |
+| M23.4 | **捕获与回退**：`torch.cuda.graph` 捕获整步（注意 M19 教训：捕获期不能有 grad-相关回退/不能有同步/不能有动态 host 分支）；失败时自动回落 per-layer 路径 | `stream_model.py` | 捕获成功日志；replay 到输出与 eager 差 ≤1ulp（`test_*_within_ulp` 风格） | 整模型 37GB |
+| M23.5 | **基准与调优**：fixed-token A/B；观察 GPU 队列饱和后 kernel 时间是否从「host 受限」变回「计算受限」→ 决定下一步是 kernel（M26）还是 I/O（M24） | `m20_bench.py` | **目标 13–15 tok/s**；m20_timeline 中 host 项（sync/replay/调度）应降至个位数 ms | 整模型 37GB |
 
 ### M24 I/O 流水（1–2 天，与 M23 配合）
 
-| ID | 任务 | 说明 | 验收 |
-|---|---|---|---|
-| M24.1 | **读盘特性测量**：`probe/m24_io_bench.py`——3.41MB 记录随机读延迟分布（p50/p95/p99）、并发 worker 数（4/8/16）、page cache 命中/污染、O_DIRECT（Windows: `FILE_FLAG_NO_BUFFERING`）效果 | 现有 `probe/m15_read_bench.py` 扩展 | 延迟分布表；选定最优读取方式 |
-| M24.2 | **异步读与图重叠**：陷入 miss 时尽早提交（gate 之后立刻），让读盘与图内 GPU 计算并行；双缓冲 staging 避免等 copy | `_decode_submit_misses`、pinned 缓冲 | miss 步 wall 下降；p99 改善 |
-| M24.3 | **尾部延迟**：定位 max 366.7ms 的来源（盘抖动/GC/热降频/OS 调度）；必要的线程优先级/GC 关闭（`gc.freeze()`） | `m20_timeline` 每步 max 记录 | p99 记录与缓解 |
+| ID | 任务 | 说明 | 验收 | 需载入模型 |
+|---|---|---|---|---|
+| M24.1 | **读盘特性测量**：`probe/m24_io_bench.py`——3.41MB 记录随机读延迟分布（p50/p95/p99）、并发 worker 数（4/8/16）、page cache 命中/污染、O_DIRECT（Windows: `FILE_FLAG_NO_BUFFERING`）效果 | 现有 `probe/m15_read_bench.py` 扩展 | 延迟分布表；选定最优读取方式 | —（只读 q4 文件，~0） |
+| M24.2 | **异步读与图重叠**：陷入 miss 时尽早提交（gate 之后立刻），让读盘与图内 GPU 计算并行；双缓冲 staging 避免等 copy | `_decode_submit_misses`、pinned 缓冲 | miss 步 wall 下降；p99 改善 | 整模型 37GB |
+| M24.3 | **尾部延迟**：定位 max 366.7ms 的来源（盘抖动/GC/热降频/OS 调度）；必要的线程优先级/GC 关闭（`gc.freeze()`） | `m20_timeline` 每步 max 记录 | p99 记录与缓解 | 整模型 37GB |
 
 ### M25（可选）REAP 式剪枝 512→256（2–3 天 + 评测）
 
-| ID | 任务 | 说明 | 验收 |
-|---|---|---|---|
-| M25.1 | **贡献度打分**：按 `S_j = mean_t[g_j(t)·‖f_j(t)‖₂]`（M20.4 已收集频次/门控；需在 prefill 对选中 token 取专家输出范数）给每层 512 专家打分 | 借鉴 R4/R5 | 每层排序 + 估计覆盖损失 |
-| M25.2 | **决策门**：M20.4 的 `coverage@256 ≥95%` 且 M17 18 题掉分 ≤1 题（且扩展集掉分可接受）才推进；否则停在此处只做驻留 | — | 书面决策记录 |
-| M25.3 | **裁剪实现**：gate 行裁剪 + 专家编号重映射 + `tools/requant_q4.py` 只写 256 专家 → 新 `q4_pruned/`（专家 34.9GB + 非专家 ≈ 43GB → **全驻留**）；`expert_swiglu_limit`/模型 config 同步 | `tools/` 新脚本 | 能 init/跑通；全 256 驻留时 hit=100%、miss=0 |
-| M25.4 | **质量评测**：M17 18 题 + 扩展集 vs M19 基线；记录 `m15_equiv` 差异（token 预期变化） | `_eval/` | 掉分报告；不达标就保留原 512 专家 |
+| ID | 任务 | 说明 | 验收 | 需载入模型 |
+|---|---|---|---|---|
+| M25.1 | **贡献度打分**：按 `S_j = mean_t[g_j(t)·‖f_j(t)‖₂]`（M20.4 已收集频次/门控；需在 prefill 对选中 token 取专家输出范数）给每层 512 专家打分 | 借鉴 R4/R5 | 每层排序 + 估计覆盖损失 | 整模型 37GB |
+| M25.2 | **决策门**：M20.4 的 `coverage@256 ≥95%` 且 M17 18 题掉分 ≤1 题（且扩展集掉分可接受）才推进；否则停在此处只做驻留 | — | 书面决策记录 | —（看 M20.4 数字） |
+| M25.3 | **裁剪实现**：gate 行裁剪 + 专家编号重映射 + `tools/requant_q4.py` 只写 256 专家 → 新 `q4_pruned/`（专家 34.9GB + 非专家 ≈ 43GB → **全驻留**）；`expert_swiglu_limit`/模型 config 同步 | `tools/` 新脚本 | 能 init/跑通；全 256 驻留时 hit=100%、miss=0 | 逐层 BF16 分片（GB 级，不常驻） |
+| M25.4 | **质量评测**：M17 18 题 + 扩展集 vs M19 基线；记录 `m15_equiv` 差异（token 预期变化） | `_eval/` | 掉分报告；不达标就保留原 512 专家 | 整模型 ~43–44GB（全驻留） |
 
 ### M26 kernel 融合、GEMM 与并发（3–4 天）
 
-| ID | 任务 | 预期收益 | 验收 |
-|---|---|---|---|
-| M26.1 | **KDA 投影合并**：每层 6 个 W8 GEMV 合成 1 个多输出 kernel（一次读 x，按行段写 6 个输出），减少 kernel 发射 | attn_kda 30ms → ~18–22ms | 基准 + 误差界；端到端 A/B |
-| M26.2 | **专家 GEMV 融合**：8 个专家打包成 group-batched kernel（`ne` 固定 8，行索引一次载入），或 `gate/up` 两次 GEMV 合 1 次（同时算 SiLU）；`down` 尾融合直接加权归约 | expert_graph 21.5 → ~15ms | 同上 |
-| M26.3 | **argmax 融进 lm_head W8**：`gpu_w8_gemv` 输出后接 argmax（GPU 上做，D2H 只拷 1 个 id + logit）| 省 ~4ms/步 + 少一次大张量传输 | 与 host argmax 一致；采样温度 0 时等价 |
-| M26.4 | **M=8 GEMM 路径**：为 self-spec 准备：width 8 时专家用 `gpu_w4_gemm`（M 维并行），一次权重读服务 8 行 | 为 M27 铺路 | 基准：M=8 相对 8×GEMV 吞吐 ≥2× |
-| M26.5 | **并发请求（批处理）**：server 支持 2–4 个同时 decode（batch 维 M=2..4）：权重读一次摊多请求、专家并集；先做静态 batch（同批走一步），再评估 | 总吞吐 ×1.5–2；单请求延迟略升 | `m26_batch_bench.py`：aggregate tok/s；token 正确性 |
-| M26.6 | **长上下文成本**（M27 前哨）：测 4K/16K/64K 上下文下 MLA KV 显存与带宽、是否需 KV int8；KDA 常数性验证 | 决定是否需要 KV 量化 | 曲线表 |
+| ID | 任务 | 预期收益 | 验收 | 需载入模型 |
+|---|---|---|---|---|
+| M26.1 | **KDA 投影合并**：每层 6 个 W8 GEMV 合成 1 个多输出 kernel（一次读 x，按行段写 6 个输出），减少 kernel 发射 | attn_kda 30ms → ~18–22ms | 基准 + 误差界；端到端 A/B | 微基准：合成张量；端到端：整模型 37GB |
+| M26.2 | **专家 GEMV 融合**：8 个专家打包成 group-batched kernel（`ne` 固定 8，行索引一次载入），或 `gate/up` 两次 GEMV 合 1 次（同时算 SiLU）；`down` 尾融合直接加权归约 | expert_graph 21.5 → ~15ms | 同上 | 微基准：合成张量；端到端：整模型 37GB |
+| M26.3 | **argmax 融进 lm_head W8**：`gpu_w8_gemv` 输出后接 argmax（GPU 上做，D2H 只拷 1 个 id + logit）| 省 ~4ms/步 + 少一次大张量传输 | 与 host argmax 一致；采样温度 0 时等价 | 微基准：合成张量；端到端：整模型 37GB |
+| M26.4 | **M=8 GEMM 路径**：为 self-spec 准备：width 8 时专家用 `gpu_w4_gemm`（M 维并行），一次权重读服务 8 行 | 为 M27 铺路 | 基准：M=8 相对 8×GEMV 吞吐 ≥2× | 微基准：合成张量；端到端：整模型 37GB |
+| M26.5 | **并发请求（批处理）**：server 支持 2–4 个同时 decode（batch 维 M=2..4）：权重读一次摊多请求、专家并集；先做静态 batch（同批走一步），再评估 | 总吞吐 ×1.5–2；单请求延迟略升 | `m26_batch_bench.py`：aggregate tok/s；token 正确性 | 整模型 ~38–39GB（batch 2–4） |
+| M26.6 | **长上下文成本**（M27 前哨）：测 4K/16K/64K 上下文下 MLA KV 显存与带宽、是否需 KV int8；KDA 常数性验证 | 决定是否需要 KV 量化 | 曲线表 | 整模型 37GB+K（长上下文 KV） |
 
 ### M27 self-spec（多 token）与原生 BD 路径评估（5–8 天，最后）
 
-| ID | 任务 | 说明 | 验收 |
-|---|---|---|---|
-| M27.1 | **原生 BD 前向评估**：模型是 AR+BD 联合训练；先做「BD 模式单次前向出块」最小实现（参考 M6 的双向 KDA 块内扫描 + 双向 MLA 块内注意力），测质量（18 题）与 tpf | 决定走 BD 草稿+AR 验证（官方 Self-Spec）还是 M6 现有 draft | tpf、接受率、质量数字 |
-| M27.2 | **M6 草案接图**：草稿与验证两遍都进 HIP Graph（复用 M23 的 body）；草稿/验证共享静态缓冲 | 参考 R8/R9（草稿专家集膨胀控制） | 端到端 tok/s；贪心与 AR 48/48 一致回归 |
-| M27.3 | **专家并集膨胀控制**：width 8 下每层 top-8 并集 ~20–40 专家 → 超过 arena 槽会 miss 暴增；用置信扩张截断/只对常驻专家草稿（cache-only drafting） | 参考 R8/R9 | 草稿接受率 vs miss 率权衡表 |
-| M27.4 | **采样支持**：拒绝采样与温度/top-p 兼容；流式输出无 U+FFFD（沿用 `stable_decode`） | `server.py` | 分布一致性测试；端到端 30–50 tok/s 目标 |
+| ID | 任务 | 说明 | 验收 | 需载入模型 |
+|---|---|---|---|---|
+| M27.1 | **原生 BD 前向评估**：模型是 AR+BD 联合训练；先做「BD 模式单次前向出块」最小实现（参考 M6 的双向 KDA 块内扫描 + 双向 MLA 块内注意力），测质量（18 题）与 tpf | 决定走 BD 草稿+AR 验证（官方 Self-Spec）还是 M6 现有 draft | tpf、接受率、质量数字 | 整模型 37GB |
+| M27.2 | **M6 草案接图**：草稿与验证两遍都进 HIP Graph（复用 M23 的 body）；草稿/验证共享静态缓冲 | 参考 R8/R9（草稿专家集膨胀控制） | 端到端 tok/s；贪心与 AR 48/48 一致回归 | 整模型 37GB |
+| M27.3 | **专家并集膨胀控制**：width 8 下每层 top-8 并集 ~20–40 专家 → 超过 arena 槽会 miss 暴增；用置信扩张截断/只对常驻专家草稿（cache-only drafting） | 参考 R8/R9 | 草稿接受率 vs miss 率权衡表 | 整模型 37GB |
+| M27.4 | **采样支持**：拒绝采样与温度/top-p 兼容；流式输出无 U+FFFD（沿用 `stable_decode`） | `server.py` | 分布一致性测试；端到端 30–50 tok/s 目标 | 整模型 37GB |
 
 ### M28 发布与文档（贯穿，收尾 1 天）
 
