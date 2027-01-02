@@ -51,10 +51,12 @@
 - 路由：每层活跃专家 ~498/512；单 (prompt, 层) prefill 并集均值 66.6，98% ≤208 槽（短 prompt 50–70，长 prompt 峰值 275–333）→ M22.2 自适应驻留可行。
 - M21：prefill 预热 6.25→3.6–3.9s（冷 9.98→8.5s）；decode 未变 106.6ms/9.38 tok/s；下一个可压点 = 剩余 read_wait 1.6s（跨层预取）+ decode 本身。
 
-- **M22.1** 18080 默认加 `--prefix-checkpoint-every 64`；查 `every=0` 时 R3 `cached=202` 却 TTFT 31s 的异常（M21 报告的待查项）
+- **M22.1** 非专家减重：dense L0–1（2 层 MLP）+ 40 个 shared expert bf16→int8 行级（复用 `quantize_w8_rowwise`，`_W8Linear`）；先量出占用
 - **M22.2** prompt 自适应驻留（按 prefill 并集决定每层保留哪些专家，短 prompt 50–70 个，长 prompt 溢出回退）
-- **M22.3** arena 208→256 评估（显存余量：现 alloc 35.9GB；256 槽预计 +6GB 量级，需压测 peak）
-- **M22.4** 非专家减重（见 M20_REPORT §6 init 分项：读 meta/emb/lm_head 12.8s）→ 之后 **M23 整步 HIP Graph**（最大不确定性）→ M24 I/O → M26 kernel/并发 → M27 self-spec → M28 发布
+- **M22.3** arena 208→256 评估（显存余量：现 alloc 35.9GB；256 槽预计 +6GB 量级，需压测 peak ≤44GB）
+- **M22.4** （评估）288 槽：仅当 M22.1 省出空间且 peak 仍 ≤44GB 时试，否则记录上限
+- **顺带收尾项（非 M22.1 本体）**：18080 启动参数加 `--prefix-checkpoint-every 64`；查 `every=0` 时 R3 `cached=202` 却 TTFT 31s 的异常（M21 报告待查项）
+- 之后 **M23 整步 HIP Graph**（最大不确定性）→ M24 I/O → M26 kernel/并发 → M27 self-spec → M28 发布
 
 ## 常用命令（都在 `C:/LLaDA3-ROCm/worktrees/dev` 下，Python 用 `C:/Users/pamphile/AI/ComfyUI/venv/Scripts/python.exe`）
 
