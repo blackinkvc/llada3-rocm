@@ -329,12 +329,15 @@ E:\LLaDA3-ROCm\                 # 项目根（不进 git）
   （生僻字/上下标不再变 FFFD）。端到端 504+128 **8.33→9.27 tok/s**（last50 8.97，TTFT 13.13→**11.37s**，gpu_peak 37.18GB，
   host_peak 11.44GB，hit 92.1%，0.087 GB/token，7 项 DoD PASS）；`pytest` **75 passed**。→ `docs/M19_REPORT.md`
 
-### M20+（后续优化 · 规划中，2027-01-02）
-- **状态 🗺️ 规划**：从 M19 的 9.27 tok/s 出发，分阶段推进（详见 **[docs/ROADMAP_M20.md](ROADMAP_M20.md)**）：
-  M20 路由统计与专家画像探针 → M21 prompt 自适应驻留集/arena 扩容（208→~256 槽）→ M22 **每层 MoE 整图（HIP Graph，去掉 topk_idx.cpu 同步）**
-  → M23（可选，质量门禁）REAP 式 512→256 专家剪枝以支持全驻留 → M24 KDA/专家 kernel 融合与 M=8 GEMM → M25 self-spec（多 token）接图。
-  目标阶梯：M21 10–11 / M22 13–15 / M24 18–25 / M25 30–50 tok/s（60 不作硬承诺）。
-  社区工作调研与借鉴标注统一记在 **[docs/COMMUNITY_REFS.md](COMMUNITY_REFS.md)**（当前未复制任何第三方代码）。
+### M20+（后续优化 · 规划中，2027-01-02；v2 详细计划）
+- **状态 🗺️ 规划**：从 M19 的 9.27 tok/s 出发，分阶段推进（详见 **[docs/ROADMAP_M20.md](ROADMAP_M20.md)** v2：含缺口检查、WBS、决策门）：
+  M20 基线/测量（timeline 剖析、基准规范、**asym 质量基线**、路由统计与专家画像）→
+  M21 prefill/TTFT 优化 → M22 驻留与显存（非专家减重、prompt 自适应驻留、arena 208→256）→
+  M23 **单 token 整步 HIP Graph**（layer body 重构 + miss 零权重占位/回退）→ M24 I/O 流水 →
+  M25（可选，质量门禁）REAP 式 512→256 剪枝以支持全驻留 → M26 kernel 融合/M=8 GEMM/argmax 融合/并发 batch →
+  M27 self-spec（多 token）接图与原生 BD 模式评估 → M28 发布与文档。
+  目标阶梯：M22 10–11 / M23 13–15 / M26 18–25 / M27 30–50 tok/s（60 不作硬承诺）。
+  社区工作调研与借鉴标注统一记在 **[docs/COMMUNITY_REFS.md](COMMUNITY_REFS.md)**（R1–R16；当前未复制任何第三方代码）。
 
 ---
 
