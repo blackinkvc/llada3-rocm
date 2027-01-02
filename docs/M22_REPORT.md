@@ -1,6 +1,6 @@
 # M22 报告：驻留、显存与自适应路由
 
-> 日期：2027-01-02 · 状态：进行中（M22.1 完成；M22.2–M22.4 见后续小节）
+> 日期：2027-01-02 · 状态：完成（M22.1/M22.2 落地；M22.3 实测受 47.1GB 池上限阻断，按 ROADMAP 退回 208 槽；M22.4 不再尝试）
 > 关联：[ROADMAP_M20.md](ROADMAP_M20.md) · [M20_REPORT.md](M20_REPORT.md) · [M21_REPORT.md](M21_REPORT.md) · [M23_REPORT.md](M23_REPORT.md)
 
 ## M22.1 非专家减重：dense L0–1 + 40 个 shared expert int8 行级
@@ -120,3 +120,62 @@
   离线界说明 208 槽上没有大收益空间 → 真收益要靠 M22.3 扩槽与 M23 消 host 开销。
 - 单测：新增 `test_arena_fixed_partition_evicts_only_elastic`（合成 arena，验证固定集不被顶出、换 prompt 替换固定集、全固定退化）；
   `test_runtime_config.py` 增加新开关断言。
+
+---
+
+## M22.3 arena 扩容 208 → 256 槽：实测被 47.1 GB 池上限阻断（按 ROADMAP 退回 208 槽）
+
+### 结论先行
+
+**256 槽在本机（GPU 池 47.10 GB）不可行，208 槽是实测可用的上限，默认维持 208 不变。**
+ROADMAP 的「peak alloc ≤44 GB（留 ~3 GB 余量）」只按 `torch.cuda.memory_allocated()` 记账，
+漏了 **每进程 ~7.2–8.3 GB 的 torch 之外 GPU 常驻开销**（HIP 上下文 / 运行时 / 代码段 / 其他进程），
+47.10 GB 池子里 torch 实际能拿到的上限约 **38.8 GB（到 free=0）**；208 槽 init 后已经占掉
+reserved 36.65 GB、只剩 3.23 GB free。再往上加 4 槽（+0.5 GB）就开始在 KDA 逐层图捕获处失败。
+
+### 逐槽位实测（`logs/_m22_slot_probe.py`，每次新进程、`q4_sym_m18`、42 层 resident、M22.1/M22.2 默认开）
+
+`memory_allocated` / `memory_reserved` / `mem_get_info().free`（GB）：
+
+| 槽/层 | arena 布局 | init 结果 | init 后 alloc / reserved / free | 失败点 |
+|---:|---|---|---|---|
+| **208** | split（默认） | **OK** 22.3 s | 35.56 / 36.65 / **3.23** | —（`m5_accept` 全流程 7/7 PASS） |
+| 212 | split | 失败 | before graphs: 33.37 / 36.38 / 7.39 | `_build_kda_layer_graphs` 第 33 层捕获时 `hipErrorLaunchFailure` |
+| 216 | split | 失败 | before graphs: 33.93 / 36.88 / 6.39 | 同上，第 18 层 |
+| 216 | 单块（`LLADA3_NO_ARENA_SPLIT=1`） | init 完成 20.6 s | 36.63 / 37.73 / **0.56** | free 已不足 1 GB，无法进入 forward |
+| 224 | 单块 | init 完成 20.8 s | 37.69 / 38.80 / **0.00** | `m5_accept --per-layer 224`：init 22.8 s 后首个 prefill 即 `AbortHandler` |
+| **256（目标）** | split | 失败 | `materialize_nonexperts` 前: 35.99 / 36.24 / 8.13 | 在 `materialize_nonexperts` 的 `.to(device)` 中 `AbortHandler`（与 M22.1 探针偶发的崩溃同型，但这里可稳定复现） |
+
+诊断日志：`logs/_m22_sp_{208,212,216}_split.log`、`_m22_sp_{216,224}_nosplit.log`、
+`_m22_sp_256_split.log`、`_m22_m5_accept_224_nosplit.{log,json}`。
+
+### 为什么 256 槽装不下（字节账）
+
+- 每槽每层 `3,317,760 B`（sym W4 记录），40 层 → 每加 1 槽/层 = **0.1327 GB**。
+- 208 → 256 需 +48 槽 = **+6.37 GB**：arena 本体 27.60 → 33.97 GB。
+- 按 208 的实测外推：256 槽 init 后 torch alloc ≈ 35.56 + 6.37 = **41.93 GB**，
+  `m5_accept` prefill peak ≈ **42.5 GB**（单看 alloc 似乎 <44 GB），
+  但 reserved ≈ 43+ GB，加上本机固定的 ~7.2–8.3 GB torch 外开销 → **需要 ~51 GB > 47.10 GB 池**；
+  实际表现是连 `materialize_nonexperts` 都过不去，比外推更早失败。
+- 224（+2.12 GB）在关闭 split 后勉强能 init 完，但 free=0.00 GB、首个 prefill 就崩；
+  说明有效余量不是 44 GB 而是 **≈38 GB（alloc+reserved）**，且还要留 ≥1–3 GB free 才能跑 kernel / 捕获图。
+- 合成内存测试（`logs/_m22_mt_{38,40,42}.log`）佐证：分配 38 GB（free 4.34）kernel 正常，
+  40 GB（free 0.33）→ `AbortHandler`。本机 kernel / graph capture 需要 GB 级 free 余量，不能贴边。
+
+### 门禁结论（M22.3 DoD）
+
+- **未达 PASS**：`m5_accept --new 128 --per-layer 256` 无法完成 init，7 项 DoD 的 peak 项无从压测；
+  peak ≤44 GB 的前提（arena 256 + 其余常驻 + prefill 临时量）在 47.1 GB UMA 池上物理不成立。
+- 按 ROADMAP 的兜底条款执行：**退 208 槽，不硬撑**（OOM 会打死 context），保持默认
+  `per_layer_cache=208`、`arena_split=True` 不变，无代码改动。
+- 附注：`arena_split` 关闭能让 init 多挤出 1–2 槽（212/216 split 在 KDA 图捕获失败、224 单块能 init），
+  但 M21.2b 已证明单块布局 grouped W4 GEMM 慢 ~5×，且 224 单块 forward 直接崩——不是可用路径。
+
+## M22.4（评估）288 槽：不再尝试，上限按 208 记录
+
+- 288 槽仅 arena 本体 = 40 × 288 × 3,317,760 B = **38.22 GB**，加非专家常驻（~5.6 GB）后
+  init alloc 已 ~43.8 GB（还没算 ~2.7 GB 图捕获与 ~8 GB 运行时开销），远超 47.10 GB 池；
+  按 ROADMAP「若 M22.1 省出空间且 peak ≤44 GB 再试；否则记录上限」，直接记录上限、不做无谓压测。
+- 项目层面结论：在 47.1 GB 池 + 当前运行时开销下，**208 槽/层是硬上限**；后续命中率与速度提升
+  不能指望扩槽，要靠 M23（整步图消 host 开销、静态 KV/位置管理）以及减少每层图/运行时占用
+  去换余量。若未来要 256+ 槽，需要先解决 torch 外 ~8 GB 常驻占用，或换更大显存的机器。

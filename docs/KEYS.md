@@ -155,6 +155,9 @@ MLA 层共 6 个 attention 键 + 2 norm + 与 MoE 层相同的 gate/shared/专�
 | `lm_head_w8` | `LLADA3_NO_LMHEAD_W8` | 开（`=1` 关闭） | lm_head int8 行级 GEMV（M18c） |
 | `kda_w8` | `LLADA3_NO_KDA_W8` | 开（`=1` 关闭） | KDA 6 个投影 int8 行级（M19） |
 | `nonexpert_w8` | `LLADA3_NO_NONEXPERT_W8` | 开（`=1` 关闭） | dense L0–1 MLP + 40 个 shared expert int8 行级（M22.1） |
+| `adaptive_residency` | `LLADA3_NO_ADAPTIVE_RESIDENCY` | 开（`=1` 关闭） | prompt 自适应驻留：新近度加权填槽 + 固定/弹性分区（M22.2） |
+| `residency_fixed` | `LLADA3_RESIDENCY_FIXED` | `96` | 每层固定集专家数（decode 不淘汰；M22.2） |
+| `residency_recent` | `LLADA3_RESIDENCY_RECENT` | `32` | 新近度权重覆盖的 prompt 末尾 token 数（M22.2） |
 | `prefill_w4_gemm` | `LLADA3_NO_PREFILL_W4_GEMM` | 开（`=1` 关闭） | prefill 专家 grouped W4 GEMM（M21.2；关闭回退解包+linear） |
 | `arena_split` | `LLADA3_NO_ARENA_SPLIT` | 开（`=1` 关闭） | packed arena 每层独立分配（M21.2b） |
 | `rmsnorm_fast` | `LLADA3_NO_RMSNORM_FAST` | 开（`=1` 关闭） | 单 Triton kernel RMSNorm 快路径（M18） |
