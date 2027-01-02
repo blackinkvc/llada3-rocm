@@ -42,6 +42,8 @@ SWITCHES = [
      "int8 row-wise KDA projections q/k/v/f/g/o (M19)"),
     ("nonexpert_w8", "LLADA3_NO_NONEXPERT_W8", True, True,
      "int8 row-wise dense L0-1 MLP + 40 shared experts (M22.1)"),
+    ("adaptive_residency", "LLADA3_NO_ADAPTIVE_RESIDENCY", True, True,
+     "M22.2 prompt-adaptive residency: recency-boosted prefill fill + fixed/elastic slot partition"),
     ("rmsnorm_fast", "LLADA3_NO_RMSNORM_FAST", True, True,
      "single Triton RMSNorm kernel fast path (M18)"),
     ("kda_graph", "LLADA3_NO_KDA_GRAPH", True, True,
@@ -66,6 +68,10 @@ SWITCHES = [
      "thread-pool workers for q4 record reads"),
     ("gemv_cfg", "LLADA3_GEMV_CFG", "64:1", False,
      "Triton W4 GEMV launch config block_k:num_warps inside expert graphs"),
+    ("residency_fixed", "LLADA3_RESIDENCY_FIXED", 96, False,
+     "M22.2 pinned (fixed) slots per layer after prefill; 0 disables the partition"),
+    ("residency_recent", "LLADA3_RESIDENCY_RECENT", 32, False,
+     "M22.2 recency boost: experts of the last N prompt tokens are ranked first at fill time"),
 ]
 
 
@@ -94,6 +100,7 @@ class RuntimeConfig:
     lm_head_w8: bool = True
     kda_w8: bool = True
     nonexpert_w8: bool = True
+    adaptive_residency: bool = True
     rmsnorm_fast: bool = True
     kda_graph: bool = True
     mla_graph: bool = True
@@ -106,6 +113,8 @@ class RuntimeConfig:
     dec_splits: int = 4
     read_workers: int = 8
     gemv_cfg: str = "64:1"
+    residency_fixed: int = 96
+    residency_recent: int = 32
 
     @property
     def gemv_block_k(self) -> int:

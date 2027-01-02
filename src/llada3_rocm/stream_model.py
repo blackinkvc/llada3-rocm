@@ -459,7 +459,8 @@ class ExpertLRU:
             self.by_layer[layer_idx].move_to_end(e)
         self.rt.stats.expert_hits += 1
 
-    def commit_prefill(self, layer_idx: int, desired_order: List[int]) -> None:
+    def commit_prefill(self, layer_idx: int, desired_order: List[int],
+                       fixed: Optional[List[int]] = None) -> None:
         """After an expert-major prefill layer, keep exactly ``desired_order``.
 
         ``desired_order`` lists the experts to retain in LRU order (least
@@ -555,6 +556,11 @@ class PackedExpertArena:
         self.by_layer: Dict[int, "OrderedDict[int, int]"] = {l: OrderedDict() for l in self.moe_layers}
         self._free: Dict[int, List[int]] = {l: list(range(self.capacity - 1, -1, -1))
                                             for l in self.moe_layers}
+        # M22.2: per-layer "fixed" experts (prompt-adaptive residency).  Fixed
+        # experts are never chosen as LRU victims during decode; only the
+        # elastic remainder of the pool is evicted.  Set by commit_prefill.
+        self.fixed: Dict[int, set] = {l: set() for l in self.moe_layers}
+        self.m22_miss_stats = {"miss_evict_fixed_skipped": 0}
 
     # ---- queries --------------------------------------------------------
     def slot_view(self, layer_idx: int) -> torch.Tensor:
@@ -576,16 +582,29 @@ class PackedExpertArena:
         self.rt.stats.expert_hits += 1
 
     def alloc(self, layer_idx: int, e: int, protect=None) -> int:
-        """Give ``e`` a slot (counts a miss): free slot, else evict LRU ``not in protect``."""
+        """Give ``e`` a slot (counts a miss): free slot, else evict LRU ``not in protect``.
+
+        M22.2: the layer's fixed set (prompt-adaptive residency) is skipped when
+        choosing a victim, so only elastic slots are evicted during decode.  If
+        every remaining slot is fixed/protected the fixed protection is ignored
+        before giving up (e.g. mid-prefill when a new prompt's ``protect`` set
+        overlaps an old prompt's fixed set).
+        """
         d = self.by_layer[layer_idx]
         if self._free[layer_idx]:
             slot = self._free[layer_idx].pop()
         else:
+            fixed = self.fixed.get(layer_idx, ())
             victim = None
             for k in d:
-                if protect is None or k not in protect:
+                if (protect is None or k not in protect) and k not in fixed:
                     victim = k
                     break
+            if victim is None and fixed:
+                for k in d:
+                    if protect is None or k not in protect:
+                        victim = k
+                        break
             if victim is None:
                 raise RuntimeError(f"packed arena full of protected experts (layer {layer_idx})")
             slot = d.pop(victim)
@@ -594,8 +613,14 @@ class PackedExpertArena:
         self.rt.stats.per_layer_experts.setdefault(layer_idx, set()).add(e)
         return slot
 
-    def commit_prefill(self, layer_idx: int, desired_order: List[int]) -> None:
-        """After an expert-major prefill layer, keep exactly ``desired_order``."""
+    def commit_prefill(self, layer_idx: int, desired_order: List[int],
+                       fixed: Optional[List[int]] = None) -> None:
+        """After an expert-major prefill layer, keep exactly ``desired_order``.
+
+        ``desired_order`` is least-important-first (LRU order: front evicted
+        first).  ``fixed`` (M22.2) lists the experts to pin as the layer's
+        fixed set; ``None`` keeps the previous fixed set (backward compatible).
+        """
         d = self.by_layer[layer_idx]
         want = set(desired_order)
         for e in list(d.keys()):
@@ -605,6 +630,8 @@ class PackedExpertArena:
         if missing:
             raise RuntimeError(f"packed arena commit: no slot for {missing[:4]}")
         self.by_layer[layer_idx] = OrderedDict((e, d[e]) for e in desired_order)
+        if fixed is not None:
+            self.fixed[layer_idx] = set(int(e) for e in fixed) & want
 
     def trim(self, layer_idx: Optional[int] = None) -> None:
         """No-op: the packed arena evicts at alloc/commit time (kept for API parity)."""
@@ -616,6 +643,7 @@ class PackedExpertArena:
             return
         self._free[layer_idx].extend(d.values())
         self.by_layer[layer_idx] = OrderedDict()
+        self.fixed[layer_idx] = set()
 
     def ensure(self, layer_idx: int, e: int) -> None:
         raise RuntimeError("packed arena: experts are loaded through the packed paths")
@@ -1681,11 +1709,33 @@ class StreamingLLaDA3:
         span = {int(e): (int(a), int(a) + int(c)) for e, a, c in zip(uniq, starts, counts)}
 
         quota = pool.per_layer_capacity
+        fixed_list = None
         if quota:
             n_keep = min(int(quota), int(uniq.size))
             # most-used first (tie: later last occurrence) -> keep, LRU order = least used first
-            sel = np.lexsort(((starts + counts - 1), counts))[::-1][:n_keep]
-            desired_order = [int(uniq[i]) for i in sel[::-1]]
+            sel = np.lexsort(((starts + counts - 1), counts))[::-1]
+            ranked = [int(uniq[i]) for i in sel]
+            if self.rc.adaptive_residency:
+                # M22.2: (a) recency boost -- experts used by the last
+                # ``residency_recent`` prompt tokens are ranked first (most
+                # recent first), the remaining slots keep the frequency order;
+                # (b) fixed/elastic partition -- the top ``residency_fixed``
+                # experts of that ranking become the layer's pinned set that
+                # decode LRU misses are not allowed to evict.
+                k_rec = int(self.rc.residency_recent)
+                if k_rec > 0 and n_tok > 1:
+                    tail = flat_idx[-min(k_rec, n_tok) * k:]
+                    head: List[int] = []
+                    seen_h = set()
+                    for e in tail[::-1].tolist():
+                        if e not in seen_h:
+                            seen_h.add(e)
+                            head.append(e)
+                    ranked = head + [e for e in ranked if e not in seen_h]
+                n_fixed = int(self.rc.residency_fixed)
+                if n_fixed > 0:
+                    fixed_list = ranked[:min(n_fixed, n_keep)]
+            desired_order = ranked[:n_keep][::-1]
             desired = set(desired_order)
         else:
             desired_order, desired = [], set()
@@ -1828,7 +1878,7 @@ class StreamingLLaDA3:
                 # M21.2 fix: without this the arena keeps the pre-prefill LRU
                 # order and early decode steps miss (hit 93.4% -> 92.8%,
                 # 0.070 -> 0.077 GB/tok measured by m20_bench).
-                pool.commit_prefill(li, desired_order)
+                pool.commit_prefill(li, desired_order, fixed=fixed_list)
         else:
             # ---- M5b/M19 path: unpack each record to bf16 scratch, then F.linear
 
@@ -1920,7 +1970,7 @@ class StreamingLLaDA3:
                 _p2 = time.perf_counter()
                 _t[2] = _p2 - _p1
             if prune:
-                pool.commit_prefill(li, desired_order)
+                pool.commit_prefill(li, desired_order, fixed=fixed_list)
         new_x = outs_sorted.index_select(0, inv_gpu).view(n_tok, k, h)
         y = (new_x.type(topk_weight.dtype).mul_(topk_weight.unsqueeze(-1)).sum(dim=1)
              .type(new_x.dtype))

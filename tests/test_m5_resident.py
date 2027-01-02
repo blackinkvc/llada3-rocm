@@ -230,3 +230,52 @@ def test_triton_unpack_matches_reference():
     ref = unpack_matrix_asym(packed, scales, zp, 32, dtype=torch.bfloat16)
     out = gpu_unpack_g32(packed.cuda(), scales.cuda(), zp=zp.cuda())
     assert torch.equal(out.cpu(), ref)
+
+
+def test_arena_fixed_partition_evicts_only_elastic():
+    """M22.2 synthetic: fixed experts are never evicted while elastic slots exist."""
+    import types
+    from llada3_rocm.stream_model import PackedExpertArena, StreamStats
+
+    class FakeLayer:
+        pass
+
+    layers = []
+    for _ in range(2):
+        l = FakeLayer()
+        l.mlp = types.SimpleNamespace(experts=[object() for _ in range(8)])
+        layers.append(l)
+    rt = types.SimpleNamespace(layers=layers, stats=StreamStats(),
+                               rc=types.SimpleNamespace(arena_split=True))
+    arena = PackedExpertArena(rt, 4, 8, torch.device("cpu"))
+    for e in (0, 1, 2, 3):
+        arena.alloc(0, e)
+    arena.commit_prefill(0, [0, 1, 2, 3], fixed=[2, 3])
+    assert arena.fixed[0] == {2, 3}
+    arena.alloc(0, 4)  # evicts elastic LRU 0
+    arena.alloc(0, 5)  # evicts elastic LRU 1
+    assert arena.lookup(0, 2) >= 0 and arena.lookup(0, 3) >= 0
+    assert arena.lookup(0, 4) >= 0 and arena.lookup(0, 5) >= 0
+    arena.touch(0, 4)
+    arena.alloc(0, 6)  # all elastic: evicts 5 (LRU), never fixed 2/3
+    assert arena.lookup(0, 6) >= 0 and arena.lookup(0, 5) < 0
+    assert arena.lookup(0, 2) >= 0 and arena.lookup(0, 3) >= 0
+    # new prompt: commit replaces the fixed set (here {2, 3} -> {7})
+    arena3 = PackedExpertArena(rt, 4, 8, torch.device("cpu"))
+    for e in (0, 1, 2, 3):
+        arena3.alloc(0, e)
+    arena3.commit_prefill(0, [0, 1, 2, 3], fixed=[2, 3])
+    arena3.alloc(0, 7)  # evicts 0
+    arena3.alloc(0, 4)  # evicts 1
+    arena3.commit_prefill(0, [2, 3, 7, 4], fixed=[7])
+    assert arena3.fixed[0] == {7}
+    assert set(arena3.by_layer[0]) == {2, 3, 7, 4}
+    arena3.alloc(0, 5)  # 2 is elastic now -> evicted; fixed 7 stays
+    assert arena3.lookup(0, 7) >= 0 and arena3.lookup(0, 2) < 0
+    # if every remaining slot is fixed the alloc falls back (ignores fixed)
+    arena2 = PackedExpertArena(rt, 2, 8, torch.device("cpu"))
+    for e in (1, 2):
+        arena2.alloc(0, e)
+    arena2.commit_prefill(0, [1, 2], fixed=[1, 2])
+    slot = arena2.alloc(0, 3)
+    assert arena2.lookup(0, 3) >= 0 and slot in (0, 1)
