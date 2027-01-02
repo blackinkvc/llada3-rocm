@@ -329,10 +329,16 @@ E:\LLaDA3-ROCm\                 # 项目根（不进 git）
   （生僻字/上下标不再变 FFFD）。端到端 504+128 **8.33→9.27 tok/s**（last50 8.97，TTFT 13.13→**11.37s**，gpu_peak 37.18GB，
   host_peak 11.44GB，hit 92.1%，0.087 GB/token，7 项 DoD PASS）；`pytest` **75 passed**。→ `docs/M19_REPORT.md`
 
-### M20+（后续优化 · 规划中，2027-01-02；v2 详细计划）
-- **状态 🗺️ 规划**：从 M19 的 9.27 tok/s 出发，分阶段推进（详见 **[docs/ROADMAP_M20.md](ROADMAP_M20.md)** v2：含缺口检查、WBS、决策门）：
-  M20 基线/测量（timeline 剖析、基准规范、**asym 质量基线**、路由统计与专家画像）→
-  M21 prefill/TTFT 优化 → M22 驻留与显存（非专家减重、prompt 自适应驻留、arena 208→256）→
+### M20+（后续优化 · 2027-01-02；v2 详细计划）
+- **状态 🚧 M20 ✅ / M21 ✅（窗口 1 完成），下一步 M22–M23（窗口 2）**：从 M19 的 9.27 tok/s 出发，分阶段推进（详见 **[docs/ROADMAP_M20.md](ROADMAP_M20.md)** v2：含缺口检查、WBS、决策门）：
+  ✅ **M20 基线/测量**：timeline 剖析、固定流基准 `m20_bench`（106.58ms / 9.38 tok/s，w12 104.30ms）、
+  **Gate A** asym vs sym 42 题（41/42 vs 42/42）→ 回退 **sym 为默认**（`q4_sym_m18`，alloc 35.90GB）、
+  **Gate B** coverage@256=89.8% < 95% → 不剪枝、路由画像（每层 ~498/512 活跃、单(prompt,层)并集 66.6，98% ≤208 槽）、
+  `RuntimeConfig` + init 22.6s 分项 → `docs/M20_REPORT.md` / `docs/M20_QUALITY.md`；
+  ✅ **M21 prefill/TTFT**：grouped W4 GEMM（免解包）+ 异步 H2D + 读盘/计算流水 + arena 分拆 + 行数分桶；
+  504-token prefill 预热 **6.25→3.6–3.9s**（冷 9.98→8.5s）；前缀缓存 `--prefix-checkpoint-every 64`
+  （同 prompt TTFT 2.41→0.54s，多轮 31.4→3.11s）；decode 不变 106.58ms / 9.38 tok/s；门禁 pytest 79 / m5_accept 7/7 / m15_equiv 2211
+  → `docs/M21_REPORT.md`；→ M22 驻留与显存（非专家减重、prompt 自适应驻留、arena 208→256）→
   M23 **单 token 整步 HIP Graph**（layer body 重构 + miss 零权重占位/回退）→ M24 I/O 流水 →
   M25（可选，质量门禁）REAP 式 512→256 剪枝以支持全驻留 → M26 kernel 融合/M=8 GEMM/argmax 融合/并发 batch →
   M27 self-spec（多 token）接图与原生 BD 模式评估 → M28 发布与文档。

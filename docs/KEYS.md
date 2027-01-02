@@ -143,3 +143,26 @@ layer 5 (MoE Gated MLA):
 ```
 
 MLA 层共 6 个 attention 键 + 2 norm + 与 MoE 层相同的 gate/shared/专家；层 5 张量总数 1549 = 512×3 + 4(mlp) + 2(norm) + 6(attn) + 1?（实为 512×3=1536 + gate 2 + shared 3 + norms 2 + attn 6 = 1549 ✓）。
+
+## 9. 运行时开关（M20.5：`RuntimeConfig`）
+
+> 定义在 `src/llada3_rocm/runtime_config.py`（单一开关表 `SWITCHES`），`StreamingLLaDA3.__init__` 开头一次性解析成
+> `self.rc`（`RuntimeConfig`，frozen dataclass）；`stream_model.py` 不再散读 `os.environ`。环境变量仍完全兼容，
+> 布尔值接受 `1/true/yes/on`。`RuntimeConfig.table()` 可重新生成本表。`rt.rc.diff_from_defaults()` 看本进程改了哪些开关。
+
+| 字段 | 环境变量 | 默认 | 说明 |
+|---|---|---|---|
+| `lm_head_w8` | `LLADA3_NO_LMHEAD_W8` | 开（`=1` 关闭） | lm_head int8 行级 GEMV（M18c） |
+| `kda_w8` | `LLADA3_NO_KDA_W8` | 开（`=1` 关闭） | KDA 6 个投影 int8 行级（M19） |
+| `rmsnorm_fast` | `LLADA3_NO_RMSNORM_FAST` | 开（`=1` 关闭） | 单 Triton kernel RMSNorm 快路径（M18） |
+| `kda_graph` | `LLADA3_NO_KDA_GRAPH` | 开（`=1` 关闭） | 35 个 KDA 层逐层 decode 图（M15） |
+| `mla_graph` | `LLADA3_NO_MLA_GRAPH` | 开（`=1` 关闭） | 7 个 MLA 层逐层 decode 图（M18b） |
+| `mlp_aux_graph` | `LLADA3_MLP_AUX_GRAPH` | 关（`=1` 开启） | gate / shared expert 逐层图（M18a，opt-in） |
+| `gidx_pin` | `LLADA3_GIDX_PIN` | 关（`=1` 开启） | 专家图 slot 索引 pinned 暂存（M18a，opt-in） |
+| `miss_overlap` | `LLADA3_MISS_OVERLAP` | 关（`=1` 开启） | hit 专家 GEMV 与 miss 读盘重叠（M15b，opt-in） |
+| `expert_tail_fuse` | `LLADA3_EXPERT_TAIL_FUSE` | 关（`=1` 开启） | 加权求和 + shared 融进专家图（M18a，opt-in） |
+| `dec_splits` | `LLADA3_DEC_SPLITS` | `4` | decode miss 读盘每条记录的拆分份数 |
+| `read_workers` | `LLADA3_READ_WORKERS` | `8` | q4 读盘线程池 worker 数 |
+| `gemv_cfg` | `LLADA3_GEMV_CFG` | `64:1` | 专家图内 Triton W4 GEMV 配置 `block_k:num_warps` |
+
+M21 新增的 prefill 相关开关（若存在）同样登记在 `runtime_config.py` 的 `SWITCHES` 里并在本表追加。

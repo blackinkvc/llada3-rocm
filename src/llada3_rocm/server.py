@@ -40,8 +40,8 @@ from .stream_model import (
 )
 from . import selfspec as ss
 from .prefix_cache import PrefixCache
+from .runtime_config import DEFAULT_Q4_DIR
 
-DEFAULT_Q4_DIR = r"C:/LLaDA3-ROCm/q4"
 DEFAULT_MODEL_NAME = "llada3-air"
 THINK_TAG = "</think>"
 # <|endoftext|> (pad) and <|role_end|> (eos): generation_config eos_token_id

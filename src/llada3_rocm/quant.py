@@ -283,6 +283,124 @@ def gpu_w4_gemv(x: torch.Tensor, rec_u8: torch.Tensor, rec_f16: torch.Tensor,
 
 
 # --------------------------------------------------------------------------
+# M21.2: grouped W4 GEMM for prefill MoE (expert-major)
+# --------------------------------------------------------------------------
+_TRITON_W4_GEMM = None
+
+
+def _get_triton_w4_gemm():
+    global _TRITON_W4_GEMM
+    if _TRITON_W4_GEMM is None:
+        import triton
+        import triton.language as tl
+
+        @triton.jit
+        def _w4_grouped_gemm_kernel(
+            x_ptr, rec_ptr, sc_ptr, slot_ptr, start_ptr, end_ptr, out_ptr,
+            ROWS: tl.constexpr, K: tl.constexpr, GROUP: tl.constexpr,
+            EB: tl.constexpr, POFF: tl.constexpr, SOFF: tl.constexpr,
+            ZOFF: tl.constexpr, ZPB: tl.constexpr,
+            BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, TILE_T: tl.constexpr,
+        ):
+            """Y[a_e:b_e, row] = X[a_e:b_e] @ dequant(W4[slot[e], row])^T.
+
+            One program computes a ``[TILE_T x BLOCK_N]`` output tile of expert
+            ``program_id(0)``: the weight tile is read once and dequantised to
+            bf16 in registers, then reused across the TILE_T token rows of that
+            expert via a tensor-core dot.  No bf16 copy of the expert is ever
+            written to global memory (the M21.1 unpack path wrote 3 x 26 MB per
+            expert for ~14 rows of tokens).
+            """
+            e = tl.program_id(0)
+            nb = tl.program_id(1)
+            tb = tl.program_id(2)
+            a = tl.load(start_ptr + e)
+            b = tl.load(end_ptr + e)
+            n_r = b - a
+            t0 = tb * TILE_T
+            if t0 < n_r:
+                ts = t0 + tl.arange(0, TILE_T)
+                tmask = ts < n_r
+                slot = tl.load(slot_ptr + e).to(tl.int64)
+                base = slot * EB
+                nrows = nb * BLOCK_N + tl.arange(0, BLOCK_N)
+                rmask = nrows < ROWS
+                acc = tl.zeros([TILE_T, BLOCK_N], dtype=tl.float32)
+                for k0 in range(0, K, BLOCK_K):
+                    cols = k0 + tl.arange(0, BLOCK_K)
+                    half = cols >> 1
+                    gi = cols // GROUP
+                    pb = tl.load(rec_ptr + base + POFF + nrows[:, None] * (K // 2) + half[None, :],
+                                 mask=rmask[:, None], other=0)
+                    nib = tl.where((cols[None, :] & 1) == 0, pb & 0x0F, (pb >> 4) & 0x0F).to(tl.int32)
+                    sc = tl.load(sc_ptr + slot * (EB // 2) + (SOFF // 2)
+                                 + nrows[:, None] * (K // GROUP) + gi[None, :],
+                                 mask=rmask[:, None], other=0.0).to(tl.float32)
+                    if ZPB > 0:
+                        zb = tl.load(rec_ptr + base + ZOFF + nrows[:, None] * ZPB + (gi[None, :] >> 1),
+                                     mask=rmask[:, None], other=0)
+                        z = tl.where((gi[None, :] & 1) == 0, zb & 0x0F, (zb >> 4) & 0x0F).to(tl.float32)
+                        w = (nib.to(tl.float32) - z) * sc
+                    else:
+                        q = tl.where(nib > 7, nib - 16, nib).to(tl.float32)
+                        w = q * sc
+                    w = w.to(tl.bfloat16)
+                    xt = tl.load(x_ptr + (a + ts[:, None]) * K + cols[None, :],
+                                 mask=tmask[:, None], other=0.0)
+                    acc += tl.dot(xt, tl.trans(w))
+                out_ptrs = out_ptr + (a + ts[:, None]) * ROWS + nrows[None, :]
+                tl.store(out_ptrs, acc.to(tl.bfloat16), mask=tmask[:, None] & rmask[None, :])
+
+        _TRITON_W4_GEMM = (triton, _w4_grouped_gemm_kernel)
+    return _TRITON_W4_GEMM
+
+
+def w4_grouped_gemm_supported() -> bool:
+    """True when the M21.2 grouped W4 GEMM Triton kernel can be compiled."""
+    try:
+        _get_triton_w4_gemm()
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def gpu_w4_grouped_gemm(x: torch.Tensor, rec_u8: torch.Tensor, rec_f16: torch.Tensor,
+                        slots: torch.Tensor, starts: torch.Tensor, ends: torch.Tensor,
+                        out: torch.Tensor, *, rows: int, k: int, group: int, eb: int,
+                        poff: int, soff: int, zoff: int = 0, zpb: int = 0,
+                        max_r: Optional[int] = None, block_n: int = 32, block_k: int = 64,
+                        tile_t: int = 32, num_warps: int = 4) -> torch.Tensor:
+    """M21.2 grouped W4 GEMM: for each batch entry ``i`` compute
+    ``out[starts[i]:ends[i], :] = x[starts[i]:ends[i]] @ dequant(rec[slots[i]])^T``.
+
+    ``x`` is bf16 ``[P, k]`` with rows grouped by expert; ``starts``/``ends``
+    (int32 ``[ne]``) are absolute row spans in ``x`` and ``out``; ``rec_u8``/
+    ``rec_f16`` is the packed record buffer (arena slots or a staging block) and
+    ``slots[i]`` the record index inside it.  ``zoff``/``zpb`` select the M19
+    asymmetric code (``zpb > 0``) or the symmetric two's complement code.
+    Weights are rounded to bf16 before the multiply (same as unpack-then-linear).
+    """
+    triton, kernel = _get_triton_w4_gemm()
+    ne = int(slots.numel())
+    if ne == 0:
+        return out
+    if zpb:
+        assert zpb == (k // group + 1) // 2, (zpb, k, group)
+    else:
+        zoff = 0
+    if max_r is None:
+        max_r = int((ends - starts).max().item())
+    if max_r <= 0:
+        return out
+    grid = (ne, triton.cdiv(rows, block_n), triton.cdiv(max_r, tile_t))
+    kernel[grid](x, rec_u8, rec_f16, slots, starts, ends, out,
+                 ROWS=rows, K=k, GROUP=group, EB=eb, POFF=poff, SOFF=soff,
+                 ZOFF=int(zoff), ZPB=int(zpb), BLOCK_N=block_n, BLOCK_K=block_k,
+                 TILE_T=tile_t, num_warps=int(num_warps))
+    return out
+
+
+# --------------------------------------------------------------------------
 # Triton fused RMSNorm (M18: replaces the 7-op torch LLaDA3MoeRMSNorm chain)
 # --------------------------------------------------------------------------
 _TRITON_RMS = None

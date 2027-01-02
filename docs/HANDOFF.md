@@ -1,7 +1,7 @@
 # HANDOFF — 会话交接单（给新开的对话窗口）
 
-> 更新时间：2027-01-02 11:58 · 仓库 HEAD 以 `git log -1` / `origin/dev` 最新为准（本文件随每次提交更新）
-> 当前状态：**M19 已完成并验收，M20+ 路线图 v2 已定稿，下一步 M20.1 尚未开始。**
+> 更新时间：2027-01-02 19:05 · 仓库 HEAD 以 `git log -1` / `origin/dev` 最新为准（本文件随每次提交更新）
+> 当前状态：**窗口 1（M20–M21）已完成**：M20.1–M20.6 + M21.1–M21.4 全部落地并过门禁；下一步开**窗口 2（M22–M23，L3-02 驻留与整步图）**。
 
 ## 窗口拆分（2027-01-02 定，操作手册在桌面 `C:\Users\pamphile\Desktop\LLaDA3-ROCm 窗口任务手册\`）
 
@@ -26,29 +26,35 @@
 | 项 | 值 |
 |---|---|
 | 仓库 / worktree | `C:/LLaDA3-ROCm/worktrees/dev`（分支 `dev`，push 用 `tools/gh_push.py --branch dev --remote-branch dev`） |
-| 量化 | `q4/` = `w4g32_asym` 非对称 W4 g32，66GB（40 层 × 1.75GB），`C:/LLaDA3-ROCm/weights/meta` + `nonexpert` |
-| 基线性能 | 504+128 **9.27 tok/s**（avg 107.9ms / median 104.8 / p 尾部 366.7ms；prefill 11.37s，init 22.8s；gpu_alloc 36.66GB / peak 37.18GB；host_peak 11.44GB；hit 92.1%，0.087 GB/token） |
-| 回归 | `pytest -q tests` **75 passed**（~4 min） |
-| 18080 服务 | **正在运行**（PID 32112，`probe/m7_serve.py --port 18080 --engine ar --thinking on --history-nudge`，日志 `C:/LLaDA3-ROCm/logs/m19_serve.log`，`/health` ok），占 GPU ~36.7GB + host ~11.4GB |
-| 旧权重备份 | `C:/LLaDA3-ROCm/q4_sym_m18`（对称版 64GB，**未删**，待 M20.6 决定） |
+| 量化 | **默认 `q4_sym_m18/`（sym W4 g32，64GB）**（M20.6 切换，Gate A 判 asym 无收益）；旧 `q4/` = `w4g32_asym` 66GB 暂留未删；`C:/LLaDA3-ROCm/weights/meta` + `nonexpert` |
+| 基线性能 | 固定流 `m20_bench`（sym，M21 后 3 次）：avg **106.58ms（9.38 tok/s）** / w12 104.30ms（9.62） / median步 101.0ms / tail50 101.7ms（9.83）/ hit 93.37%，0.0704 GB/tok，init 22.3s，alloc **35.90GB**。**prefill 504 tok（M21.3 后）预热 3.6–3.9s，冷 8.5s**（基线 6.25 / 9.98） |
+| 回归 | `pytest -q tests` **79 passed**（~3m32s）；`m15_equiv`（ARGMAX 2211）、`m5_accept`（7/7 PASS，avg 99.2ms/10.08 tok/s）、`m21_prefill_equiv`（W4/解包逐位一致） |
+| 18080 服务 | 见 `logs/m21_serve*.log`；**跑任何探针/基准前先停**（`taskkill //PID <pid> //F`）。M21 后建议启动参数带 `--prefix-checkpoint-every 64`（前缀缓存命中：同 prompt TTFT 2.41→0.54s，多轮 31.4→3.11s） |
+| 旧权重（asym） | `C:/LLaDA3-ROCm/q4`（asym 66GB，**未删**，稳定后回收；`--q4` 可切回） |
 
-关键结果文件（不要凭记忆，现场读）：`C:/LLaDA3-ROCm/logs/_m19_accept_final.json`（验收）、`_m19_fixed_off/on/final/final2.json`（固定 token 流 A/B）、`_m19_ref_ids.json`（固定流 128 ids）、`_m19_m15_equiv.log`。
+关键结果文件（不要凭记忆，现场读）：`C:/LLaDA3-ROCm/logs/_m20_bench_sym.json` / `_m20_bench_m21_final2.json`（decode 固定流基准）、`_m20_timeline.json`、`_m20_qa_{asym,sym}.jsonl` + `_m20_quality_ab.json`、`_m20_router_stats.json`、`_m20_init.json`、`_m21_prefill_final.json`（prefill 时间线）、`_m21_prefix_ttft_ckpt64.json`、`_m21_gates2.log`（最终门禁）、`_m19_ref_ids.json`（固定流 128 ids）。
 
 ## 必读顺序（只读这些就够接上）
 
-1. `docs/M19_REPORT.md` — 最新一轮做了什么、数字多少（asym 量化 / KDA W8 / detokenize）
-2. `docs/ROADMAP_M20.md` — **M20→M28 详细 WBS v2**：缺口 G1–G14、任务号、验收、决策门 Gate A–D、每任务「需载入模型」列
-3. `docs/PLAN.md` 的 M18 / M19 / M20+ 段 + `README.md` 状态表
-4. `docs/COMMUNITY_REFS.md` — R1–R16 社区工作与借鉴规则（**目前未复制任何第三方代码**；引用时标 ID）
-5. memory 日志 `C:/Users/pamphile/WorkBuddy/spaces/2026_12_05_18-28-08/.workbuddy/memory/2027-01-02.md`（M18/M19/M20+ 三段）
+1. `docs/M20_REPORT.md` + `docs/M20_QUALITY.md` — 窗口 1 上半：timeline 剖析、基准规范、asym vs sym 质量 A/B（Gate A）、路由统计（Gate B 不通过）、init 分项、`RuntimeConfig`
+2. `docs/M21_REPORT.md` — 窗口 1 下半：prefill 时间线、grouped W4 GEMM（M21.2）、异步 H2D + 流水（M21.3）、前缀缓存（M21.4）
+3. `docs/ROADMAP_M20.md` — **M20→M28 详细 WBS v2**：缺口 G1–G14、任务号、验收、决策门 Gate A–D
+4. `docs/PLAN.md` 的 M19 / M20+ 段 + `README.md` 状态表
+5. `docs/COMMUNITY_REFS.md` — R1–R16 社区工作与借鉴规则（**目前未复制任何第三方代码**；引用时标 ID）
+6. memory 日志 `C:/Users/pamphile/WorkBuddy/spaces/2026_12_05_18-28-08/.workbuddy/memory/`（2027-01-02：M18/M19/M20+ 与 M20/M21 两段）
 
-## 下一步（ROADMAP 顺序，别跳）
+## 下一步（窗口 2：M22–M23，ROADMAP 顺序）
 
-- **M20.1** 先停 18080，重测 timeline 剖析（`moe_rest`/`miss_host`/`attn_kda` 还是 M18 口径，asym+KDA W8 后比例变了）
-- **M20.2** 基准规范：固定 token 流（`probe/m19_fixed_ab.py --ids logs/_m19_ref_ids.json`）×3 取 median，单次波动 ±8% 不算数
-- **M20.3** **Gate A：asym vs sym 质量 A/B**（M17 18 题 + 扩展小集）；若 asym 无明显提升 → 回退 sym（省 2GB 和一条 zp 路径）。主对话里用户认为 asym"没意思"（速度零收益），很可能回退
-- **M20.4** 路由统计探针（coverage@170/208/256/320、专家×领域、每 prompt prefill 并集）
-- 之后：M21 TTFT → M22 驻留/减重/arena 256 → **M23 整步 HIP Graph**（最大不确定性）→ M24 I/O → M25 剪枝（可选）→ M26 kernel/并发 → M27 self-spec → M28 发布
+窗口 1 结论（详见 M20/M21 报告）：
+- Gate A：asym 无收益 → 回退 **sym**（`q4_sym_m18` 已是默认）；`q4/`（asym 66GB）留取回，`--q4` 可切。
+- Gate B：coverage@256=89.8% < 95% → **不做 512→256 剪枝**（M25 提前否决）。
+- 路由：每层活跃专家 ~498/512；单 (prompt, 层) prefill 并集均值 66.6，98% ≤208 槽（短 prompt 50–70，长 prompt 峰值 275–333）→ M22.2 自适应驻留可行。
+- M21：prefill 预热 6.25→3.6–3.9s（冷 9.98→8.5s）；decode 未变 106.6ms/9.38 tok/s；下一个可压点 = 剩余 read_wait 1.6s（跨层预取）+ decode 本身。
+
+- **M22.1** 18080 默认加 `--prefix-checkpoint-every 64`；查 `every=0` 时 R3 `cached=202` 却 TTFT 31s 的异常（M21 报告的待查项）
+- **M22.2** prompt 自适应驻留（按 prefill 并集决定每层保留哪些专家，短 prompt 50–70 个，长 prompt 溢出回退）
+- **M22.3** arena 208→256 评估（显存余量：现 alloc 35.9GB；256 槽预计 +6GB 量级，需压测 peak）
+- **M22.4** 非专家减重（见 M20_REPORT §6 init 分项：读 meta/emb/lm_head 12.8s）→ 之后 **M23 整步 HIP Graph**（最大不确定性）→ M24 I/O → M26 kernel/并发 → M27 self-spec → M28 发布
 
 ## 常用命令（都在 `C:/LLaDA3-ROCm/worktrees/dev` 下，Python 用 `C:/Users/pamphile/AI/ComfyUI/venv/Scripts/python.exe`）
 
@@ -74,12 +80,13 @@ git add -A && git commit -m "..." && .../python.exe tools/gh_push.py --branch de
 
 - **同一时间只跑一个 runtime**：64GB 统一内存（GPU 池 43.87GB 报告 + OS 可见 31.65GB 是同一池），服务 36.7GB + host 11.4GB 时只剩 ~10GB；别同时开 Ollama/ComfyUI/第二个探针。arena 扩到 256 槽（M22.3）后 GPU ~43–44GB，必须压测 peak ≤44GB。
 - **图捕获期不要用 `is_grad_enabled()` 判快路径**：init 捕获图时 grad 是开的，会导致全走 fallback 并泄漏 2.2GB（M19 踩过）。
-- **测试**：`test_resident_q4_matches_streaming_q4` 用 `LLADA3_NO_KDA_W8=1` 固定两路同精度（否则 logits 差 0.83、token 一致）；`test_quant.py` 断言 sym `expert_bytes == 3_317_760`、asym `3_409_920`，改布局必同步。
+- **测试**：`test_resident_q4_matches_streaming_q4` 用 `LLADA3_NO_KDA_W8=1` 固定两路同精度（否则 logits 差 0.83、token 一致）；M21 起 packed arena 的 prefill 走 grouped W4 GEMM，两个 M5 测试的 logits 容差放宽到 ≤0.0625（1 bf16 ulp，token 仍逐位相同）；`test_quant.py` 断言 sym `expert_bytes == 3_317_760`、asym `3_409_920`，改布局必同步。
+- **prefill 三个坑（M21 踩过）**：arena 必须是每层独立分配（单块 27.6GB 让 grouped GEMM 慢 30 倍）；grouped GEMM 要按行数分桶（`max_r` 方差会拖垮整批）；层末别忘 `pool.commit_prefill(li, desired_order)`（漏了 decode 命中率会掉 0.6pp、慢 3.8%）。
 - **A/B 一定用固定 token 流**：贪心流在 ON/OFF 间首 token 易翻转，命中率差 2.8% 会掩盖真实收益。
 - **`_W8Linear` 只对单 token bf16 decode 走快路径**，prefill/self-spec/vision 回退 `F.linear`（所以 self-spec 要另外做 GEMM）。
-- 四个开关：`LLADA3_NO_KDA_W8` / `LLADA3_NO_ML_GRAPH` 等（见 `stream_model.py` 顶部与 M18/M19 报告）。
-- `q4/` 现为 asym 数据；若回退 sym，直接换回 `q4_sym_m18` 的 `meta.json` + `layer_*.q4`（或重灌）。**这两个目录不要混用**。
-- 磁盘：C 盘约剩 120GB；删 `q4_sym_m18` 可回收 64GB。
+- 开关统一走 `src/llada3_rocm/runtime_config.py`（`rt.rc`，env 完全兼容，表见 `docs/KEYS.md` §9）：M21 新增 `LLADA3_NO_PREFILL_W4_GEMM=1`（回退解包 prefill）、`LLADA3_NO_ARENA_SPLIT=1`（恢复 27.6GB 单块 arena）。
+- **默认已是 sym**（`q4_sym_m18`，`runtime_config.DEFAULT_Q4_DIR`）；`q4/` 仍是 asym 数据，两目录不要混用，切换用 `--q4` 或 `LLADA3_Q4_DIR`。M15–M19 历史探针仍写死 `q4`（asym）。
+- 磁盘：C 盘约剩 121GB；删 `q4/`（asym）可回收 66GB。
 - 用户偏好：中文；每次只推进一个聚焦点、看结果再下一步；明确说过「用 AI 做，不要报等效人工日」。
 
 ## 历史遗留（非 M20 主线，别主动做）

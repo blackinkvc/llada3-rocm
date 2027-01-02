@@ -13,7 +13,7 @@ import torch  # noqa: E402
 from llada3_rocm.stream_model import StreamingLLaDA3, TrackedCache  # noqa: E402
 from llada3_rocm.prefix_cache import snapshot_cache, restore_cache  # noqa: E402
 
-Q4 = r"C:/LLaDA3-ROCm/q4"
+Q4 = os.environ.get("LLADA3_Q4_DIR", r"C:/LLaDA3-ROCm/q4_sym_m18")
 PROMPT = [678, 7706, 300, 11406, 341]  # "The capital of France is"
 
 

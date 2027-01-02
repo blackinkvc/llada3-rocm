@@ -32,7 +32,7 @@ import sys
 import time
 import types
 from collections import OrderedDict
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -42,12 +42,14 @@ import torch.nn.functional as F
 try:  # package import
     from .weights import ShardedWeights
     from . import quant as _quant
+    from .runtime_config import RuntimeConfig
 except ImportError:  # direct sys.path use (probe scripts)
     import os
 
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
     from llada3_rocm.weights import ShardedWeights  # type: ignore
     from llada3_rocm import quant as _quant  # type: ignore
+    from llada3_rocm.runtime_config import RuntimeConfig  # type: ignore
 
 
 DEFAULT_META_DIR = r"C:/LLaDA3-ROCm/weights/meta"
@@ -538,8 +540,18 @@ class PackedExpertArena:
         self.device = device
         self.moe_layers = [i for i, l in enumerate(rt.layers) if hasattr(l.mlp, "experts")]
         self.idx = {l: i for i, l in enumerate(self.moe_layers)}
-        self.slots = torch.empty((len(self.moe_layers), self.capacity, self.eb),
-                                 dtype=torch.uint8, device=device)
+        # M21.2b: one allocation per layer (208 x 3.3MB = 690MB each).  A single
+        # contiguous [40, 208, eb] tensor (27.6GB) measured ~5x slower to read
+        # on this box (grouped W4 GEMM on a 690MB batch: 84 ms vs 15.7 ms);
+        # 40 separate 690MB allocations read at full speed.
+        if getattr(rt.rc, "arena_split", True):
+            self.slots = [
+                torch.empty((self.capacity, self.eb), dtype=torch.uint8, device=device)
+                for _ in self.moe_layers
+            ]
+        else:
+            self.slots = torch.empty((len(self.moe_layers), self.capacity, self.eb),
+                                     dtype=torch.uint8, device=device)
         self.by_layer: Dict[int, "OrderedDict[int, int]"] = {l: OrderedDict() for l in self.moe_layers}
         self._free: Dict[int, List[int]] = {l: list(range(self.capacity - 1, -1, -1))
                                             for l in self.moe_layers}
@@ -670,7 +682,11 @@ class StreamingLLaDA3:
         shard_names: Optional[List[str]] = None,
         q4_dir: Optional[str] = None,
         packed_arena: Optional[bool] = None,
+        rc: Optional[RuntimeConfig] = None,
     ):
+        _t_all = time.perf_counter()
+        self.init_timings: Dict[str, float] = {}
+        self.rc = RuntimeConfig.from_env() if rc is None else rc
         self.meta_dir = meta_dir
         self.shard_dir = shard_dir or DEFAULT_SHARD_DIR
         self.device = torch.device(device)
@@ -704,6 +720,8 @@ class StreamingLLaDA3:
                 (n, po, pb, so, sb, zo, (zb // rows if zb else 0), rows, cols)
                 for (n, po, pb, so, sb, zo, zb, rows, cols) in self._q4_mats
             )
+        self.init_timings["index_q4_layout"] = time.perf_counter() - _t_all
+        _t = time.perf_counter()
         self._missing_shards = set()
         if shard_names is not None:
             # explicit shard subset (for partial-weight tests)
@@ -711,6 +729,7 @@ class StreamingLLaDA3:
         else:
             self._allowed = None
 
+        _t = time.perf_counter()
         tc = load_text_config(meta_dir)
         self.config = tc
         M = import_official(meta_dir)
@@ -736,7 +755,7 @@ class StreamingLLaDA3:
         # ~0.011, KL ~1e-4 on real decode hidden states (probe/m18_lmhead_w8.py).
         self._lmhead_w8 = None
         self._lmhead_w8_scale = None
-        if (os.environ.get("LLADA3_NO_LMHEAD_W8", "0") not in ("1", "true", "yes")
+        if (self.rc.lm_head_w8
                 and self.device.type == "cuda"
                 and self.lm_head.weight.device.type == "cuda"):
             try:
@@ -746,6 +765,8 @@ class StreamingLLaDA3:
                 print(f"[rt] lm_head W8 disabled: {type(exc).__name__}: {exc}", file=sys.stderr)
 
         # router experts: packed W4 arena (M5e) or unpacked bf16 ExpertLRU
+        self.init_timings["meta_emb_lmhead"] = time.perf_counter() - _t
+        _t = time.perf_counter()
         if packed_arena is None:
             packed_arena = bool(resident_layers and q4_dir is not None and self.q4_layout is not None)
         self.packed_arena = bool(packed_arena and q4_dir is not None and self.q4_layout is not None)
@@ -768,14 +789,19 @@ class StreamingLLaDA3:
         self._prefill_bufs: List[torch.Tensor] = []
         self._prefill_staging: Optional[torch.Tensor] = None
         self._prefill_scratch: Optional[List[torch.Tensor]] = None
+        # M21.2: grouped W4 GEMM prefill (no bf16 unpack of the expert records)
+        self._prefill_w4_ok: Optional[bool] = None
+        self._prefill_w4_bufs: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+        self._prefill_w4_mats: Optional[tuple] = None
+        self._prefill_w4_ring: Optional[dict] = None
         # M5c: batched parallel pinned reads for decode misses
         self.decode_batched_load = True
         self._dec_pinned: Optional[torch.Tensor] = None
         self._dec_staging: Optional[torch.Tensor] = None
         # M15c: splits=4 beats 2 on cold NVMe reads (steady 150-token A/B:
         # 2->5.96 tok/s, 3->6.18, 4->6.21; see docs/M15_REPORT.md).
-        self._dec_splits = int(os.environ.get("LLADA3_DEC_SPLITS", "4"))
-        self._reader_workers = int(os.environ.get("LLADA3_READ_WORKERS", "8"))
+        self._dec_splits = self.rc.dec_splits
+        self._reader_workers = self.rc.read_workers
         # M6: fused multi-token MoE (3 Triton GEMVs / layer) for small blocks
         self.spec_fused_moe = True
         self.spec_max_tokens = 32
@@ -796,8 +822,7 @@ class StreamingLLaDA3:
         # M15b: hit-expert GEMV / miss-read overlap (sub-graph split).  Tested
         # neutral-to-slightly-worse (extra graph launches + merge kernels cost
         # more than the ~0.2ms hit replay it hides) -> opt-in only.
-        self.overlap_miss_compute = os.environ.get(
-            "LLADA3_MISS_OVERLAP", "0") in ("1", "true", "yes")
+        self.overlap_miss_compute = self.rc.miss_overlap
         self._expert_graphs_sub: Dict[object, object] = {}
         self._g_y2 = None
         # M18a: fuse weighted-sum + shared expert into the per-layer expert graph
@@ -805,26 +830,22 @@ class StreamingLLaDA3:
         # ~9 kernel launches per MoE layer).
         # NOTE: opt-in -- measured ~+6 ms/step (the in-graph tail ran slower on
         # GPU than eager: expert_graph span 34.5 ms vs 25.5+4.2+~2); see M18 report.
-        self.fuse_expert_tail = os.environ.get(
-            "LLADA3_EXPERT_TAIL_FUSE", "0") in ("1", "true", "yes")
+        self.fuse_expert_tail = self.rc.expert_tail_fuse
         self._expert_graph_fused: Dict[int, bool] = {}
         self._g_yout = None
         self._g_w = None
         # M18: Triton W4 GEMV launch config inside the expert graphs
         # ("block_k:num_warps", default 256:4 == M5g).
-        _cfg = os.environ.get("LLADA3_GEMV_CFG", "64:1").split(":")
-        self._gemv_bk, self._gemv_nw = int(_cfg[0]), int(_cfg[1])
+        self._gemv_bk, self._gemv_nw = self.rc.gemv_block_k, self.rc.gemv_num_warps
         # M15: per-layer decode CUDA graphs for the KDA (linear-attention) layers
-        self.use_kda_layer_graph = os.environ.get(
-            "LLADA3_NO_KDA_GRAPH", "0") not in ("1", "true", "yes")
+        self.use_kda_layer_graph = self.rc.kda_graph
         self._kda_g: Dict[int, dict] = {}
         self.kda_graph_seconds: float = 0.0
         # M18a: per-layer decode CUDA graphs for the two small MoE auxiliaries
         # (router gate + shared expert) and a pinned staging buffer for the
         # expert-graph slot index (async pinned->GPU instead of a blocking
         # pageable H2D copy on every layer).
-        self.use_mlp_aux_graph = os.environ.get(
-            "LLADA3_MLP_AUX_GRAPH", "0") in ("1", "true", "yes")
+        self.use_mlp_aux_graph = self.rc.mlp_aux_graph
         self._gate_g: Dict[int, dict] = {}
         self._se_g: Dict[int, dict] = {}
         self.mlp_aux_graph_seconds: float = 0.0
@@ -832,20 +853,20 @@ class StreamingLLaDA3:
         # NOTE: opt-in -- on this ROCm stack a pinned non_blocking H2D copy
         # followed by a graph replay was measured slower than the blocking
         # pageable copy it replaces (docs/M18_REPORT.md).
-        self._use_gidx_pin = os.environ.get(
-            "LLADA3_GIDX_PIN", "0") in ("1", "true", "yes")
+        self._use_gidx_pin = self.rc.gidx_pin
         # M18b: per-layer decode CUDA graphs for the 7 MLA layers (static
         # capacity-doubling KV buffers + precomputed additive mask).
-        self.use_mla_layer_graph = os.environ.get(
-            "LLADA3_NO_MLA_GRAPH", "0") not in ("1", "true", "yes")
+        self.use_mla_layer_graph = self.rc.mla_graph
         self._mla_g: Dict[int, dict] = {}
         self.mla_graph_seconds: float = 0.0
         self._mla_mask_bufs: Dict[int, torch.Tensor] = {}
         self._mla_mask_state: Dict[int, int] = {}
         self.release_after_layer = release_after_layer and not resident_layers
+        self.init_timings["arena_alloc"] = time.perf_counter() - _t
         if resident_layers:
             # M5: all non-expert tensors stay on the device for the whole session
             # (42 layers x ~134MB + dense layers = 5.63GB) -> no per-forward reload.
+            _t = time.perf_counter()
             self.materialize_nonexperts()
             # gate.forward does weight.type(torch.float32) on every call; keeping
             # the router weight in fp32 makes that a no-op (saves a 5MB cast x40/layer-step)
@@ -853,11 +874,14 @@ class StreamingLLaDA3:
                 if hasattr(layer.mlp, "gate"):
                     g = layer.mlp.gate
                     g._parameters["weight"] = nn.Parameter(g.weight.detach().float(), requires_grad=False)
+            self.init_timings["materialize_nonexperts"] = time.perf_counter() - _t
             # M19: int8 rows for the KDA projections (before the decode graphs
             # are captured so they record the int8 GEMV)
             self.kda_w8_seconds = 0.0
             self.kda_w8_modules = 0
+            _t = time.perf_counter()
             self._install_kda_w8_projections()
+            self.init_timings["kda_w8"] = time.perf_counter() - _t
             install_hooks = False
         if install_hooks is None:
             install_hooks = True
@@ -865,15 +889,24 @@ class StreamingLLaDA3:
             self._install_layer_hooks()
         # M18: one-kernel RMSNorm fast path (before any graph capture so the
         # KDA / MLA graphs record the Triton kernel, not the 7-op torch chain)
+        _t = time.perf_counter()
         self._install_rmsnorm_fastpath()
         if patch_moe:
             self._patch_moe_blocks()
+        self.init_timings["rmsnorm_patch"] = time.perf_counter() - _t
         # M15: build decode graphs for KDA layers (after weights are resident)
+        _t = time.perf_counter()
         self._build_kda_layer_graphs()
+        self.init_timings["kda_graphs"] = time.perf_counter() - _t
         # M18a: capture the per-layer router gate / shared-expert decode graphs
+        _t = time.perf_counter()
         self._build_mlp_aux_graphs()
+        self.init_timings["mlp_aux_graphs"] = time.perf_counter() - _t
         # M18b: capture the 7 MLA layers' decode graphs
+        _t = time.perf_counter()
         self._build_mla_layer_graphs()
+        self.init_timings["mla_graphs"] = time.perf_counter() - _t
+        self.init_timings["total"] = time.perf_counter() - _t_all
 
     # ---- io -----------------------------------------------------------
     def _shard_path(self, shard: str) -> str:
@@ -1488,6 +1521,107 @@ class StreamingLLaDA3:
         return outs
 
     # ---- expert-major prefill (M5b) -------------------------------------
+    # ---- M21.2: grouped W4 GEMM prefill helpers ---------------------------
+    def _prefill_w4_enabled(self, arena) -> bool:
+        """M21.2 grouped W4 GEMM path: needs the packed arena + Triton kernel."""
+        if arena is None or not self.rc.prefill_w4_gemm:
+            return False
+        if self._prefill_w4_ok is None:
+            self._prefill_w4_ok = _quant.w4_grouped_gemm_supported()
+        return self._prefill_w4_ok
+
+    def _prefill_w4_mats_tuple(self):
+        if self._prefill_w4_mats is None:
+            def pick(prefix):
+                for m in self._q4_mats:
+                    if m[0].startswith(prefix):
+                        return m
+                raise RuntimeError(f"q4 layout has no {prefix} matrix")
+            self._prefill_w4_mats = (pick("gate_proj"), pick("up_proj"), pick("down_proj"))
+        return self._prefill_w4_mats
+
+    def _prefill_w4_batch(self, experts, slot_of, span, dev):
+        """int32 GPU tensors (slots, starts, ends) + max rows for a batch of experts.
+
+        M21.3: the metadata goes through a small ring of pinned-memory buffers
+        and an async H2D copy.  ``torch.tensor(..., device=dev)`` on every
+        batch was a blocking copy that drained the stream (up to 15 ms/layer,
+        serialising the buckets of one layer).
+        """
+        ring = self._prefill_w4_ring
+        if ring is None:
+            ring = dict(
+                pin=torch.zeros((3, 512), dtype=torch.int32, pin_memory=True),
+                gpu=[torch.zeros((3, 512), dtype=torch.int32, device=dev) for _ in range(64)],
+                i=0,
+            )
+            self._prefill_w4_ring = ring
+        n = len(experts)
+        slot = ring["i"] % len(ring["gpu"])
+        ring["i"] += 1
+        pin, gpu = ring["pin"], ring["gpu"][slot]
+        pin[0, :n] = torch.tensor([slot_of(e) for e in experts], dtype=torch.int32)
+        pin[1, :n] = torch.tensor([span[e][0] for e in experts], dtype=torch.int32)
+        pin[2, :n] = torch.tensor([span[e][1] for e in experts], dtype=torch.int32)
+        gpu[:, :n].copy_(pin[:, :n], non_blocking=True)
+        max_r = max(span[e][1] - span[e][0] for e in experts)
+        return gpu[0, :n], gpu[1, :n], gpu[2, :n], max_r
+
+    def _prefill_w4_dispatch(self, rec_u8, slot_of, experts, span, xs, lim, out):
+        """Run a batch of experts, bucketed by row count.
+
+        The grid's third dimension is ``ceil(max_r / TILE_T)`` for the whole
+        batch; one expert with hundreds of rows would otherwise make every
+        other expert launch dozens of empty token tiles (measured: a 29-expert
+        batch with max_r=380 took 114 ms vs 0.14 ms/expert expected).  Buckets
+        keep ``max_r`` within 2x of their smallest member.  ``tile_t`` must
+        match :func:`quant.gpu_w4_grouped_gemm`'s default ``tile_t`` (32).
+        """
+        tile_t = 32
+        buckets = {}
+        for e in experts:
+            r = span[e][1] - span[e][0]
+            tiles = (r + tile_t - 1) // tile_t
+            buckets.setdefault(max(1, tiles).bit_length(), []).append(e)
+        rec_f16 = rec_u8.view(torch.float16)
+        dev = xs.device
+        for k in sorted(buckets):
+            es = buckets[k]
+            slots, starts, ends, max_r = self._prefill_w4_batch(es, slot_of, span, dev)
+            self._prefill_w4_run(rec_u8, rec_f16, slots, starts, ends, max_r, xs, lim, out)
+
+    def _prefill_w4_run(self, rec_u8, rec_f16, slots, starts, ends, max_r, xs, lim, out):
+        """gate + up grouped W4 GEMM -> SwiGLU (clamped) -> down grouped W4 GEMM.
+
+        ``xs`` [P, hidden] bf16 holds the token rows sorted by expert; the batch
+        entries ``(slots[i], starts[i]:ends[i])`` select which experts / rows run.
+        Results are written to ``out`` [P, hidden] (bf16) in place.
+        """
+        g = self.q4_group
+        m_gate, m_up, m_down = self._prefill_w4_mats_tuple()
+        P = xs.shape[0]
+        inter = int(m_gate[7])
+        bufs = self._prefill_w4_bufs
+        if bufs is None or bufs[0].shape[0] < P:
+            bufs = (torch.empty((P, inter), dtype=torch.bfloat16, device=xs.device),
+                    torch.empty((P, inter), dtype=torch.bfloat16, device=xs.device))
+            self._prefill_w4_bufs = bufs
+        gate, up = bufs[0][:P], bufs[1][:P]
+        common = dict(group=g, eb=self.q4_eb, max_r=max_r)
+        for m, dst in ((m_gate, gate), (m_up, up)):
+            _quant.gpu_w4_grouped_gemm(xs, rec_u8, rec_f16, slots, starts, ends, dst,
+                                       rows=m[7], k=m[8], poff=m[1], soff=m[3],
+                                       zoff=m[5], zpb=m[6], **common)
+        h = F.silu(gate)
+        if lim is not None:
+            h.clamp_(max=lim)
+            up.clamp_(min=-lim, max=lim)
+        h.mul_(up)
+        _quant.gpu_w4_grouped_gemm(h, rec_u8, rec_f16, slots, starts, ends, out,
+                                   rows=m_down[7], k=m_down[8], poff=m_down[1], soff=m_down[3],
+                                   zoff=m_down[5], zpb=m_down[6], **common)
+        return out
+
     def _prefill_moe_layer(self, mlp, hidden_states, topk_idx, topk_weight,
                            prune: bool = True):
         """Expert-major prefill MoE for one layer.
@@ -1573,87 +1707,201 @@ class StreamingLLaDA3:
                 hit_list.append(e)
             else:
                 miss_e.append(e)
-        for e in hit_list:
-            pool.touch(li, e)
-            if arena is not None:
-                wg, wu, wd = self._unpack_raw_to_scratch(
-                    arena.slot_view(li)[arena.lookup(li, e)])
-                run(e, wg, wu, wd)
-            else:
-                mod = experts_mod[e]
-                run(e, mod.gate_proj.weight, mod.up_proj.weight, mod.down_proj.weight)
-        if prof is not None:
-            _p1 = time.perf_counter()
-            _t[0] = _p1 - _p0
 
-        if miss_e:
+        use_w4 = self._prefill_w4_enabled(arena)
+        if use_w4:
+            # M21.2: compute the experts straight from the packed W4 records with
+            # grouped W4 GEMMs (gate/up/down); no bf16 unpack of the three
+            # matrices per expert (M21.1: unpack + small GEMM was 0.4 ms/expert).
+            xs = flat.index_select(0, rows_all).contiguous()
             eb = self.q4_eb
-            path = _quant.q4_layer_path(self.q4_dir, li)
             chunk = int(self.prefill_chunk)
-            if not self._prefill_bufs:
-                self._prefill_bufs = [
-                    torch.empty(chunk * eb, dtype=torch.uint8, pin_memory=True),
-                    torch.empty(chunk * eb, dtype=torch.uint8, pin_memory=True),
-                ]
-                self._prefill_staging = torch.empty(chunk * eb, dtype=torch.uint8, device=dev)
-            bufs = self._prefill_bufs
-            staging = self._prefill_staging
-            if self._q4_reader is None:
-                self._q4_reader = _Q4Reader(self._reader_workers)
-            reader = self._q4_reader
-            n_chunks = (len(miss_e) + chunk - 1) // chunk
+            pending = None
+            n_chunks = 0
+            bufs = staging = reader = None
+            buf_busy = [None, None]  # M21.3: event of the async H2D copy from bufs[b]
+            if miss_e:
+                path = _quant.q4_layer_path(self.q4_dir, li)
+                if not self._prefill_bufs:
+                    self._prefill_bufs = [
+                        torch.empty(chunk * eb, dtype=torch.uint8, pin_memory=True),
+                        torch.empty(chunk * eb, dtype=torch.uint8, pin_memory=True),
+                    ]
+                    self._prefill_staging = torch.empty(chunk * eb, dtype=torch.uint8, device=dev)
+                bufs = self._prefill_bufs
+                staging = self._prefill_staging
+                if self._q4_reader is None:
+                    self._q4_reader = _Q4Reader(self._reader_workers)
+                reader = self._q4_reader
+                n_chunks = (len(miss_e) + chunk - 1) // chunk
 
-            def submit(ci):
-                return reader.submit(path, miss_e[ci * chunk:(ci + 1) * chunk], eb, bufs[ci % 2])
+                def submit(ci):
+                    b = ci % 2
+                    ev = buf_busy[b]
+                    if ev is not None:
+                        # the reader threads may only refill bufs[b] once the
+                        # previous async H2D copy out of it has completed
+                        ev.synchronize()
+                    return reader.submit(path, miss_e[ci * chunk:(ci + 1) * chunk], eb, bufs[b])
 
-            pending = submit(0)
-            for ci in range(n_chunks):
-                part = miss_e[ci * chunk:(ci + 1) * chunk]
-                for f in pending:
-                    f.result()
-                npart = len(part)
-                staging[:npart * eb].copy_(bufs[ci % 2][:npart * eb], non_blocking=False)
-                if ci + 1 < n_chunks:
-                    pending = submit(ci + 1)  # reads overlap the compute below
-                for j, e in enumerate(part):
-                    raw = staging[j * eb:(j + 1) * eb]
-                    if arena is not None:
+                pending = submit(0)  # first read chunk overlaps the hit compute below
+            if prof is not None:
+                _ta = time.perf_counter()
+                _t[0] = _ta - _p0
+            if hit_list:
+                for e in hit_list:
+                    pool.touch(li, e)
+                self._prefill_w4_dispatch(arena.slot_view(li), lambda e: arena.lookup(li, e),
+                                          hit_list, span, xs, lim, outs_sorted)
+            if prof is not None:
+                _tb = time.perf_counter()
+                _t[1] = _tb - _ta
+                _ta = _tb
+            if miss_e:
+                for ci in range(n_chunks):
+                    part = miss_e[ci * chunk:(ci + 1) * chunk]
+                    b = ci % 2
+                    for f in pending:
+                        f.result()
+                    npart = len(part)
+                    # M21.3: async H2D (ordered on the stream before everything
+                    # below that reads `staging`); the pinned buffer is recycled
+                    # two chunks later, guarded by the copy event in submit().
+                    staging[:npart * eb].copy_(bufs[b][:npart * eb], non_blocking=True)
+                    ev = torch.cuda.Event()
+                    ev.record()
+                    buf_busy[b] = ev
+                    if ci + 1 < n_chunks:
+                        pending = submit(ci + 1)  # reads overlap the compute below
+                    new_desired = []  # (expert, slot) allocated to the arena this chunk
+                    trans = []  # (expert, staging index) for experts not kept in the arena
+                    for j, e in enumerate(part):
+                        raw = staging[j * eb:(j + 1) * eb]
                         if e in desired:
                             slot = arena.alloc(li, e, protect=desired)  # counts the miss
                             arena.slot_view(li)[slot].copy_(raw, non_blocking=True)
-                            wg, wu, wd = self._unpack_raw_to_scratch(arena.slot_view(li)[slot])
+                            new_desired.append((e, slot))
                         else:
                             self.stats.expert_misses += 1
                             self.stats.per_layer_experts.setdefault(li, set()).add(e)
-                            wg, wu, wd = self._unpack_raw_to_scratch(raw)
-                        run(e, wg, wu, wd)
-                    elif e in desired:
-                        sd = self._unpack_record_sd(raw)
-                        mod = experts_mod[e]
-                        res = mod.load_state_dict(sd, strict=False, assign=True)
-                        if res.missing_keys or res.unexpected_keys:
-                            raise RuntimeError(f"prefill q4 assign mismatch L{li} e{e}")
-                        run(e, mod.gate_proj.weight, mod.up_proj.weight, mod.down_proj.weight)
-                    else:
-                        for (name, poff, pbytes, soff, sbytes, zoff, zpb, rows, cols), out_t in zip(mats, scratch):
-                            packed = raw[poff:poff + pbytes].view(rows, cols // 2)
-                            scales = raw[soff:soff + sbytes].view(torch.float16).reshape(rows, cols // g)
-                            zp_t = raw[zoff:zoff + zpb * rows].view(rows, zpb) if zpb else None
-                            _quant.gpu_unpack_g32(packed, scales, g, out=out_t, zp=zp_t)
-                        run(e, scratch[0], scratch[1], scratch[2])
-                    self.stats.reads += 1
-                    self.stats.bytes_read += eb
-                    self.stats.expert_reads += 1
-                    self.stats.expert_bytes += eb
-                    if arena is None:
-                        self.stats.expert_misses += 1
-                        self.stats.per_layer_experts.setdefault(li, set()).add(e)
+                            trans.append((e, j))
+                        self.stats.reads += 1
+                        self.stats.bytes_read += eb
+                        self.stats.expert_reads += 1
+                        self.stats.expert_bytes += eb
+                    # M21.3: compute this chunk's experts right away so the GEMMs
+                    # overlap the reads of the next chunks (was deferred to the
+                    # end of the layer, serialised after the last read).
+                    if new_desired:
+                        slot_of = {e: s for e, s in new_desired}
+                        self._prefill_w4_dispatch(arena.slot_view(li), lambda e: slot_of[e],
+                                                  [e for e, _ in new_desired], span, xs, lim,
+                                                  outs_sorted)
+                    if trans:
+                        idx_of = {e: j for e, j in trans}
+                        self._prefill_w4_dispatch(staging, lambda e: idx_of[e],
+                                                  [e for e, _ in trans], span, xs, lim,
+                                                  outs_sorted)
+            if prof is not None:
+                _p2 = time.perf_counter()
+                _t[2] = _p2 - _ta
+            if prune:
+                # M21.2 fix: without this the arena keeps the pre-prefill LRU
+                # order and early decode steps miss (hit 93.4% -> 92.8%,
+                # 0.070 -> 0.077 GB/tok measured by m20_bench).
+                pool.commit_prefill(li, desired_order)
+        else:
+            # ---- M5b/M19 path: unpack each record to bf16 scratch, then F.linear
 
-        if prof is not None:
-            _p2 = time.perf_counter()
-            _t[2] = _p2 - _p1
-        if prune:
-            pool.commit_prefill(li, desired_order)
+            arena = self.arena
+            hit_list = []
+            miss_e = []
+            for e in uniq.tolist():
+                if pool.is_loaded(li, e):
+                    hit_list.append(e)
+                else:
+                    miss_e.append(e)
+            for e in hit_list:
+                pool.touch(li, e)
+                if arena is not None:
+                    wg, wu, wd = self._unpack_raw_to_scratch(
+                        arena.slot_view(li)[arena.lookup(li, e)])
+                    run(e, wg, wu, wd)
+                else:
+                    mod = experts_mod[e]
+                    run(e, mod.gate_proj.weight, mod.up_proj.weight, mod.down_proj.weight)
+            if prof is not None:
+                _p1 = time.perf_counter()
+                _t[0] = _p1 - _p0
+
+            if miss_e:
+                eb = self.q4_eb
+                path = _quant.q4_layer_path(self.q4_dir, li)
+                chunk = int(self.prefill_chunk)
+                if not self._prefill_bufs:
+                    self._prefill_bufs = [
+                        torch.empty(chunk * eb, dtype=torch.uint8, pin_memory=True),
+                        torch.empty(chunk * eb, dtype=torch.uint8, pin_memory=True),
+                    ]
+                    self._prefill_staging = torch.empty(chunk * eb, dtype=torch.uint8, device=dev)
+                bufs = self._prefill_bufs
+                staging = self._prefill_staging
+                if self._q4_reader is None:
+                    self._q4_reader = _Q4Reader(self._reader_workers)
+                reader = self._q4_reader
+                n_chunks = (len(miss_e) + chunk - 1) // chunk
+
+                def submit(ci):
+                    return reader.submit(path, miss_e[ci * chunk:(ci + 1) * chunk], eb, bufs[ci % 2])
+
+                pending = submit(0)
+                for ci in range(n_chunks):
+                    part = miss_e[ci * chunk:(ci + 1) * chunk]
+                    for f in pending:
+                        f.result()
+                    npart = len(part)
+                    staging[:npart * eb].copy_(bufs[ci % 2][:npart * eb], non_blocking=False)
+                    if ci + 1 < n_chunks:
+                        pending = submit(ci + 1)  # reads overlap the compute below
+                    for j, e in enumerate(part):
+                        raw = staging[j * eb:(j + 1) * eb]
+                        if arena is not None:
+                            if e in desired:
+                                slot = arena.alloc(li, e, protect=desired)  # counts the miss
+                                arena.slot_view(li)[slot].copy_(raw, non_blocking=True)
+                                wg, wu, wd = self._unpack_raw_to_scratch(arena.slot_view(li)[slot])
+                            else:
+                                self.stats.expert_misses += 1
+                                self.stats.per_layer_experts.setdefault(li, set()).add(e)
+                                wg, wu, wd = self._unpack_raw_to_scratch(raw)
+                            run(e, wg, wu, wd)
+                        elif e in desired:
+                            sd = self._unpack_record_sd(raw)
+                            mod = experts_mod[e]
+                            res = mod.load_state_dict(sd, strict=False, assign=True)
+                            if res.missing_keys or res.unexpected_keys:
+                                raise RuntimeError(f"prefill q4 assign mismatch L{li} e{e}")
+                            run(e, mod.gate_proj.weight, mod.up_proj.weight, mod.down_proj.weight)
+                        else:
+                            for (name, poff, pbytes, soff, sbytes, zoff, zpb, rows, cols), out_t in zip(mats, scratch):
+                                packed = raw[poff:poff + pbytes].view(rows, cols // 2)
+                                scales = raw[soff:soff + sbytes].view(torch.float16).reshape(rows, cols // g)
+                                zp_t = raw[zoff:zoff + zpb * rows].view(rows, zpb) if zpb else None
+                                _quant.gpu_unpack_g32(packed, scales, g, out=out_t, zp=zp_t)
+                            run(e, scratch[0], scratch[1], scratch[2])
+                        self.stats.reads += 1
+                        self.stats.bytes_read += eb
+                        self.stats.expert_reads += 1
+                        self.stats.expert_bytes += eb
+                        if arena is None:
+                            self.stats.expert_misses += 1
+                            self.stats.per_layer_experts.setdefault(li, set()).add(e)
+
+            if prof is not None:
+                _p2 = time.perf_counter()
+                _t[2] = _p2 - _p1
+            if prune:
+                pool.commit_prefill(li, desired_order)
         new_x = outs_sorted.index_select(0, inv_gpu).view(n_tok, k, h)
         y = (new_x.type(topk_weight.dtype).mul_(topk_weight.unsqueeze(-1)).sum(dim=1)
              .type(new_x.dtype))
@@ -1750,7 +1998,7 @@ class StreamingLLaDA3:
         decode graphs are captured.  ``LLADA3_NO_KDA_W8=1`` disables.
         """
         if (self.device.type != "cuda" or not self.resident_layers
-                or os.environ.get("LLADA3_NO_KDA_W8", "0") in ("1", "true", "yes")):
+                or not self.rc.kda_w8):
             return 0
         t0 = time.time()
         n = 0
@@ -2049,7 +2297,7 @@ class StreamingLLaDA3:
         (2 per layer + 7 kv_a_layernorm + final norm).  Non-bf16 / CPU / odd
         shapes fall back to the original implementation.
         """
-        if os.environ.get("LLADA3_NO_RMSNORM_FAST", "0") in ("1", "true", "yes"):
+        if not self.rc.rmsnorm_fast:
             return
         M = import_official(self.meta_dir)
         cls = M.LLaDA3MoeRMSNorm

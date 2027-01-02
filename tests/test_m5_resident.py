@@ -19,7 +19,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "src"))
 
 SHARD_DIR = os.environ.get("LLADA3_SHARD_DIR", r"E:/LLaDA3-ROCm/weights/hf_bf16")
-Q4_DIR = os.environ.get("LLADA3_Q4_DIR", r"C:/LLaDA3-ROCm/q4")
+Q4_DIR = os.environ.get("LLADA3_Q4_DIR", r"C:/LLaDA3-ROCm/q4_sym_m18")
 PROMPT_IDS = [678, 7706, 300, 11406, 341]  # "The capital of France is"
 
 
@@ -67,7 +67,11 @@ def test_resident_q4_matches_streaming_q4(monkeypatch):
     out_r, logits_r, _ = greedy_generate(rt_r, PROMPT_IDS, new_tokens=3)
 
     assert out_s == out_r
-    assert _logits_equal(logits_s, logits_r) == 0.0
+    # M21.2: the resident (packed arena) runtime runs prefill through the
+    # grouped W4 GEMM, which dequantises in fp32 and casts once; the streaming
+    # runtime still uses unpack-to-bf16 + F.linear.  Same tokens, logits within
+    # one bf16 ulp at typical magnitudes (cf. test_fused_gemv_path_matches_within_ulp).
+    assert _logits_equal(logits_s, logits_r) <= 0.0625
     snap = rt_r.stats.snapshot()
     assert snap["layer_loads"] == 3  # only at init
     assert snap["layer_releases"] == 0
@@ -130,7 +134,9 @@ def test_packed_arena_matches_bf16_arena():
     a = run_steps(False, 8)   # bf16 ExpertLRU arena
     b = run_steps(True, 8)    # packed W4 arena
     assert [t for t, _ in a] == [t for t, _ in b]
-    assert _logits_equal([x for _, x in a], [x for _, x in b]) == 0.0
+    # M21.2: the packed arena prefills with the grouped W4 GEMM (fp32
+    # accumulation), the bf16 arena with unpack + bf16 F.linear -> <= 1 ulp.
+    assert _logits_equal([x for _, x in a], [x for _, x in b]) <= 0.0625
 
 
 @pytest.mark.skipif(not _have_q4(2), reason="q4 layer 2 not quantized / no GPU")

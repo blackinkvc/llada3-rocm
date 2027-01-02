@@ -64,7 +64,7 @@ def main():
     ap.add_argument("--arena", choices=["packed", "bf16"], default="packed")
     ap.add_argument("--new", type=int, default=128)
     ap.add_argument("--prompt-file", default=r"C:/LLaDA3-ROCm/prompt512.txt")
-    ap.add_argument("--q4", default=r"C:/LLaDA3-ROCm/q4")
+    ap.add_argument("--q4", default=os.environ.get("LLADA3_Q4_DIR", r"C:/LLaDA3-ROCm/q4_sym_m18"))
     ap.add_argument("--out", default=r"C:/LLaDA3-ROCm/m5_accept.json")
     ap.add_argument("--no-prebuild-graphs", dest="prebuild_graphs",
                     action="store_false", default=True,

@@ -1,0 +1,747 @@
+[
+ {
+  "id": "zh_01",
+  "domain": "zh",
+  "prompt": "请介绍一下杭州西湖的主要景点和游玩路线，控制在两百字以内。"
+ },
+ {
+  "id": "zh_02",
+  "domain": "zh",
+  "prompt": "中国的四大发明是什么？它们分别对世界文明产生了怎样的影响？"
+ },
+ {
+  "id": "zh_03",
+  "domain": "zh",
+  "prompt": "为什么天空是蓝色的，而日出日落时又变成了红色？请用通俗的语言解释。"
+ },
+ {
+  "id": "zh_04",
+  "domain": "zh",
+  "prompt": "家里的冰箱冷藏室应该设置在多少度比较合适？不同食物该如何分区存放？"
+ },
+ {
+  "id": "zh_05",
+  "domain": "zh",
+  "prompt": "请写一段两百字左右的文字，描写秋天清晨的公园。"
+ },
+ {
+  "id": "zh_06",
+  "domain": "zh",
+  "prompt": "劳动合同到期后公司不续签，员工是否可以要求经济补偿？依据是什么？"
+ },
+ {
+  "id": "zh_07",
+  "domain": "zh",
+  "prompt": "请解释一下什么是通货膨胀，以及它对普通家庭储蓄的影响。"
+ },
+ {
+  "id": "zh_08",
+  "domain": "zh",
+  "prompt": "我想在周末带父母去爬泰山，请帮我规划一个两天一夜的行程。"
+ },
+ {
+  "id": "zh_09",
+  "domain": "zh",
+  "prompt": "《红楼梦》中贾宝玉、林黛玉和薛宝钗三人的性格特点分别是什么？"
+ },
+ {
+  "id": "zh_10",
+  "domain": "zh",
+  "prompt": "请用简单的语言说明什么是区块链，以及它有哪些常见应用场景。"
+ },
+ {
+  "id": "zh_11",
+  "domain": "zh",
+  "prompt": "感冒和流感有什么区别？出现哪些症状时应该及时就医？"
+ },
+ {
+  "id": "zh_12",
+  "domain": "zh",
+  "prompt": "如何用高压锅炖牛肉才能使肉质软烂又不失口感？请给出步骤。"
+ },
+ {
+  "id": "zh_13",
+  "domain": "zh",
+  "prompt": "请介绍一下京杭大运河的历史意义和沿线的代表性城市。"
+ },
+ {
+  "id": "zh_14",
+  "domain": "zh",
+  "prompt": "手机电池应该随用随充还是用完再充？怎样充电更有利于延长电池寿命？"
+ },
+ {
+  "id": "zh_15",
+  "domain": "zh",
+  "prompt": "什么是碳中和？实现碳中和的主要途径有哪些？"
+ },
+ {
+  "id": "zh_16",
+  "domain": "zh",
+  "prompt": "请推荐五本适合中学生阅读的课外书，并各用一句话说明推荐理由。"
+ },
+ {
+  "id": "zh_17",
+  "domain": "zh",
+  "prompt": "比赛中的点球大战是怎么进行的？有什么心理博弈？"
+ },
+ {
+  "id": "zh_18",
+  "domain": "zh",
+  "prompt": "请解释一下股票市场中的市盈率指标，以及它高低的含义。"
+ },
+ {
+  "id": "zh_19",
+  "domain": "zh",
+  "prompt": "新房装修后如何有效去除甲醛？通风和其他方法各有什么优缺点？"
+ },
+ {
+  "id": "zh_20",
+  "domain": "zh",
+  "prompt": "请写一封简短的感谢信，感谢邻居在你出差期间帮忙照顾宠物。"
+ },
+ {
+  "id": "zh_21",
+  "domain": "zh",
+  "prompt": "长江三峡指的是哪三个峡谷？三峡工程的主要功能有哪些？"
+ },
+ {
+  "id": "zh_22",
+  "domain": "zh",
+  "prompt": "为什么说睡眠对记忆力很重要？成年人每晚应该睡多久？"
+ },
+ {
+  "id": "zh_23",
+  "domain": "zh",
+  "prompt": "请介绍一下中国传统二十四节气中的立夏，以及相关的民间习俗。"
+ },
+ {
+  "id": "zh_24",
+  "domain": "zh",
+  "prompt": "网购收到商品后发现与描述不符，消费者可以通过哪些途径维权？"
+ },
+ {
+  "id": "zh_25",
+  "domain": "zh",
+  "prompt": "请简述人工智能发展史上的三次浪潮及其主要特征。"
+ },
+ {
+  "id": "zh_26",
+  "domain": "zh",
+  "prompt": "家庭电路中空气开关跳闸了，可能有哪些原因？应该怎样排查？"
+ },
+ {
+  "id": "zh_27",
+  "domain": "zh",
+  "prompt": "请介绍一下苏州园林的艺术特点，并举出两个代表性园林。"
+ },
+ {
+  "id": "zh_28",
+  "domain": "zh",
+  "prompt": "如何给儿童挑选合适的自行车？选购时要注意哪些安全问题？"
+ },
+ {
+  "id": "zh_29",
+  "domain": "zh",
+  "prompt": "请用三句话总结《西游记》的主要故事情节。"
+ },
+ {
+  "id": "en_01",
+  "domain": "en",
+  "prompt": "Explain the difference between TCP and UDP in simple terms, with one example use case for each."
+ },
+ {
+  "id": "en_02",
+  "domain": "en",
+  "prompt": "Write a short paragraph describing what you would see on a walk through a busy farmers market."
+ },
+ {
+  "id": "en_03",
+  "domain": "en",
+  "prompt": "Why do airplanes fly? Explain lift in a way a high school student could understand."
+ },
+ {
+  "id": "en_04",
+  "domain": "en",
+  "prompt": "What are the main differences between renewable and non-renewable energy sources?"
+ },
+ {
+  "id": "en_05",
+  "domain": "en",
+  "prompt": "Summarize the plot of Romeo and Juliet in about 120 words."
+ },
+ {
+  "id": "en_06",
+  "domain": "en",
+  "prompt": "How does a refrigerator keep food cold? Describe the basic cycle."
+ },
+ {
+  "id": "en_07",
+  "domain": "en",
+  "prompt": "What is compound interest, and why is it important for long-term savings?"
+ },
+ {
+  "id": "en_08",
+  "domain": "en",
+  "prompt": "List five tips for giving an effective presentation at work, with a brief reason for each."
+ },
+ {
+  "id": "en_09",
+  "domain": "en",
+  "prompt": "Explain the water cycle using clear, everyday language."
+ },
+ {
+  "id": "en_10",
+  "domain": "en",
+  "prompt": "What caused the Industrial Revolution to begin in Britain in the eighteenth century?"
+ },
+ {
+  "id": "en_11",
+  "domain": "en",
+  "prompt": "Write a polite email to a colleague asking to reschedule a meeting."
+ },
+ {
+  "id": "en_12",
+  "domain": "en",
+  "prompt": "How do vaccines train the immune system? Keep the explanation non-technical."
+ },
+ {
+  "id": "en_13",
+  "domain": "en",
+  "prompt": "What is the difference between weather and climate?"
+ },
+ {
+  "id": "en_14",
+  "domain": "en",
+  "prompt": "Describe three ways to reduce food waste at home."
+ },
+ {
+  "id": "en_15",
+  "domain": "en",
+  "prompt": "What was the significance of the Apollo 11 mission?"
+ },
+ {
+  "id": "en_16",
+  "domain": "en",
+  "prompt": "Explain how a bill becomes a law in the United States Congress."
+ },
+ {
+  "id": "en_17",
+  "domain": "en",
+  "prompt": "What are the pros and cons of remote work for software teams?"
+ },
+ {
+  "id": "en_18",
+  "domain": "en",
+  "prompt": "How does GPS determine your location? Explain the basic idea of trilateration."
+ },
+ {
+  "id": "en_19",
+  "domain": "en",
+  "prompt": "Write a short product description for a reusable insulated water bottle."
+ },
+ {
+  "id": "en_20",
+  "domain": "en",
+  "prompt": "Why do oceans have tides? Mention the roles of the moon and the sun."
+ },
+ {
+  "id": "en_21",
+  "domain": "en",
+  "prompt": "What is the difference between a simile and a metaphor? Give two examples of each."
+ },
+ {
+  "id": "en_22",
+  "domain": "en",
+  "prompt": "Describe the main steps in brewing a cup of pour-over coffee at home."
+ },
+ {
+  "id": "en_23",
+  "domain": "en",
+  "prompt": "What are the common symptoms of dehydration and how can it be prevented?"
+ },
+ {
+  "id": "en_24",
+  "domain": "en",
+  "prompt": "Explain what a database index is and why it speeds up queries."
+ },
+ {
+  "id": "en_25",
+  "domain": "en",
+  "prompt": "What factors should a family consider when choosing a health insurance plan?"
+ },
+ {
+  "id": "en_26",
+  "domain": "en",
+  "prompt": "How did the invention of the printing press change European society?"
+ },
+ {
+  "id": "en_27",
+  "domain": "en",
+  "prompt": "Write a short story opening (about 80 words) set in a lighthouse during a storm."
+ },
+ {
+  "id": "en_28",
+  "domain": "en",
+  "prompt": "What is machine learning, and how does it differ from traditional programming?"
+ },
+ {
+  "id": "code_01",
+  "domain": "code",
+  "prompt": "用 Python 写一个函数，判断一个字符串是否为回文串，忽略大小写和非字母数字字符。"
+ },
+ {
+  "id": "code_02",
+  "domain": "code",
+  "prompt": "这段代码为什么死循环？\n```python\ni = 0\nwhile i < 10:\n    print(i)\n```"
+ },
+ {
+  "id": "code_03",
+  "domain": "code",
+  "prompt": "请解释 Python 中列表和元组的区别，并说明各自适用的场景。"
+ },
+ {
+  "id": "code_04",
+  "domain": "code",
+  "prompt": "用 JavaScript 写一个函数，接收一个整数数组，返回所有偶数的平方组成的新数组。"
+ },
+ {
+  "id": "code_05",
+  "domain": "code",
+  "prompt": "下面的 SQL 会查出什么？\n```sql\nSELECT name FROM users WHERE age > 30 ORDER BY name DESC LIMIT 5;\n```"
+ },
+ {
+  "id": "code_06",
+  "domain": "code",
+  "prompt": "请用 Python 实现二分查找，并说明时间复杂度。"
+ },
+ {
+  "id": "code_07",
+  "domain": "code",
+  "prompt": "C++ 中 `int* const p` 和 `const int* p` 有什么区别？"
+ },
+ {
+  "id": "code_08",
+  "domain": "code",
+  "prompt": "下面的 Python 代码输出什么？\n```python\na = [1, 2, 3]\nprint(a[::-1])\n```"
+ },
+ {
+  "id": "code_09",
+  "domain": "code",
+  "prompt": "用 Python 写一个函数，统计一段文本中每个单词出现的次数，并返回出现最多的三个单词。"
+ },
+ {
+  "id": "code_10",
+  "domain": "code",
+  "prompt": "请修复这段代码中的 bug：\n```python\ndef avg(nums):\n    return sum(nums) / len(nums)\nprint(avg([]))\n```"
+ },
+ {
+  "id": "code_11",
+  "domain": "code",
+  "prompt": "解释一下 HTTP 状态码 200、301、404、500 分别代表什么。"
+ },
+ {
+  "id": "code_12",
+  "domain": "code",
+  "prompt": "用 Python 写一个装饰器，在函数执行前后打印当前时间。"
+ },
+ {
+  "id": "code_13",
+  "domain": "code",
+  "prompt": "请说明 Git 中 merge 和 rebase 的区别，各自适合什么场景。"
+ },
+ {
+  "id": "code_14",
+  "domain": "code",
+  "prompt": "下面的代码有什么问题？\n```python\nfor i in range(len(lst)):\n    print(lst[i])\n    lst.append(i)\n```"
+ },
+ {
+  "id": "code_15",
+  "domain": "code",
+  "prompt": "用 Python 的 collections 模块统计字符串 'abracadabra' 中每个字符出现的次数。"
+ },
+ {
+  "id": "code_16",
+  "domain": "code",
+  "prompt": "请写一个 SQL 查询，找出订单表中下单次数最多的前五位客户。"
+ },
+ {
+  "id": "code_17",
+  "domain": "code",
+  "prompt": "解释一下什么是堆（heap）数据结构，以及它常用于哪些算法。"
+ },
+ {
+  "id": "code_18",
+  "domain": "code",
+  "prompt": "用递归实现斐波那契数列第 n 项，并说明为什么会很慢、如何改进。"
+ },
+ {
+  "id": "code_19",
+  "domain": "code",
+  "prompt": "下面代码的输出是什么？\n```python\nprint(0.1 + 0.2 == 0.3)\n```"
+ },
+ {
+  "id": "code_20",
+  "domain": "code",
+  "prompt": "请写一个正则表达式，匹配形如 2027-01-02 的日期字符串。"
+ },
+ {
+  "id": "code_21",
+  "domain": "code",
+  "prompt": "解释 Python 中的 GIL，以及它对多线程程序的影响。"
+ },
+ {
+  "id": "code_22",
+  "domain": "code",
+  "prompt": "用 Python 写一个函数，把嵌套列表展开成一维列表。"
+ },
+ {
+  "id": "code_23",
+  "domain": "code",
+  "prompt": "下面的代码运行时会报什么错？为什么？\n```python\nd = {'a': 1}\nprint(d['b'])\n```"
+ },
+ {
+  "id": "code_24",
+  "domain": "code",
+  "prompt": "请写一个 Bash 命令，统计当前目录下所有 .py 文件的总行数。"
+ },
+ {
+  "id": "math_01",
+  "domain": "math",
+  "prompt": "计算 17 × 23 的值，并写出步骤。"
+ },
+ {
+  "id": "math_02",
+  "domain": "math",
+  "prompt": "解方程 3x + 7 = 22。"
+ },
+ {
+  "id": "math_03",
+  "domain": "math",
+  "prompt": "一个长方形的长是 12 厘米，宽是 5 厘米，求它的周长和面积。"
+ },
+ {
+  "id": "math_04",
+  "domain": "math",
+  "prompt": "求 1 到 50 所有整数之和。"
+ },
+ {
+  "id": "math_05",
+  "domain": "math",
+  "prompt": "化简分数 84/126 到最简形式。"
+ },
+ {
+  "id": "math_06",
+  "domain": "math",
+  "prompt": "已知等差数列首项为 5，公差为 3，求前 10 项的和。"
+ },
+ {
+  "id": "math_07",
+  "domain": "math",
+  "prompt": "一个圆的半径是 7 厘米，求它的面积（π 取 3.14）。"
+ },
+ {
+  "id": "math_08",
+  "domain": "math",
+  "prompt": "求 2 的 10 次方是多少。"
+ },
+ {
+  "id": "math_09",
+  "domain": "math",
+  "prompt": "已知直角三角形两条直角边分别为 6 和 8，求斜边长。"
+ },
+ {
+  "id": "math_10",
+  "domain": "math",
+  "prompt": "解不等式 2x − 5 > 3。"
+ },
+ {
+  "id": "math_11",
+  "domain": "math",
+  "prompt": "从一副 52 张的扑克牌中随机抽一张，抽到红桃的概率是多少？"
+ },
+ {
+  "id": "math_12",
+  "domain": "math",
+  "prompt": "计算 (3/4) ÷ (9/16) 的值。"
+ },
+ {
+  "id": "math_13",
+  "domain": "math",
+  "prompt": "某商品原价 200 元，打八折后再降价 10%，现价是多少？"
+ },
+ {
+  "id": "math_14",
+  "domain": "math",
+  "prompt": "求函数 f(x) = x² − 4x + 3 的最小值。"
+ },
+ {
+  "id": "math_15",
+  "domain": "math",
+  "prompt": "已知 a + b = 12，a − b = 4，求 a 和 b 的值。"
+ },
+ {
+  "id": "math_16",
+  "domain": "math",
+  "prompt": "求 sin 30° + cos 60° 的值。"
+ },
+ {
+  "id": "math_17",
+  "domain": "math",
+  "prompt": "把 0.375 化成分数并约分。"
+ },
+ {
+  "id": "math_18",
+  "domain": "math",
+  "prompt": "一个正方体的棱长是 4 厘米，求它的体积和表面积。"
+ },
+ {
+  "id": "math_19",
+  "domain": "math",
+  "prompt": "若 x² = 49，求 x 的所有可能值。"
+ },
+ {
+  "id": "math_20",
+  "domain": "math",
+  "prompt": "计算 15% 的 240 是多少。"
+ },
+ {
+  "id": "math_21",
+  "domain": "math",
+  "prompt": "甲乙两数之比是 3:5，两数之和是 64，求这两个数。"
+ },
+ {
+  "id": "math_22",
+  "domain": "math",
+  "prompt": "求 3、6、9、12、15 这五个数的平均数和中位数。"
+ },
+ {
+  "id": "math_23",
+  "domain": "math",
+  "prompt": "已知 log₂ 8 = a，求 a 的值。"
+ },
+ {
+  "id": "math_24",
+  "domain": "math",
+  "prompt": "一个三角形两个内角分别为 45° 和 65°，求第三个内角。"
+ },
+ {
+  "id": "K1",
+  "domain": "qa",
+  "prompt": "乙二胺四乙酸（EDTA）的化学式是什么？它与 Ca²⁺ 形成络合物时的化学计量比是多少？请直接给出答案并简要说明。"
+ },
+ {
+  "id": "K2",
+  "domain": "qa",
+  "prompt": "1998 年诺贝尔生理学或医学奖授予了哪三位科学家？他们因发现什么而获奖？"
+ },
+ {
+  "id": "K3",
+  "domain": "qa",
+  "prompt": "二十四史中，哪一部是编年体通史？请给出书名与作者。"
+ },
+ {
+  "id": "K4",
+  "domain": "qa",
+  "prompt": "请说明 Post 对应问题（Post Correspondence Problem）由谁在何时提出，以及它是否可判定。"
+ },
+ {
+  "id": "M1",
+  "domain": "qa",
+  "prompt": "一件商品先提价 25%，再降价 20%。最终价格与最初价格相比是涨了、跌了还是不变？请给出推理和最终结论。"
+ },
+ {
+  "id": "M2",
+  "domain": "qa",
+  "prompt": "求 7^2027 除以 100 的余数。请写出计算过程，并以「余数：X」的格式给出最终答案。"
+ },
+ {
+  "id": "M3",
+  "domain": "qa",
+  "prompt": "从 1 到 100 这 100 个整数中随机取出两个不同的数，它们的和能被 3 整除的概率是多少？请给出精确分数。"
+ },
+ {
+  "id": "M4",
+  "domain": "qa",
+  "prompt": "有两根粗细不均匀的绳子，每根完整烧完都恰好需要 1 小时。你只有火柴，如何精确量出 45 分钟？"
+ },
+ {
+  "id": "M5",
+  "domain": "qa",
+  "prompt": "如果今天是星期三，那么 100 天后是星期几？"
+ },
+ {
+  "id": "G1",
+  "domain": "qa",
+  "prompt": "下列整数中哪一个是质数：91、111、113、119？请给出判断和理由。"
+ },
+ {
+  "id": "C1",
+  "domain": "qa",
+  "prompt": "下面这段 Python 代码会输出什么？请写出输出结果。\n```python\ndef f(n):\n    return n if n < 10 else f(n // 10) + n % 10\nprint(f(2027))\n```"
+ },
+ {
+  "id": "C2",
+  "domain": "qa",
+  "prompt": "下面代码的本意是打印列表 nums 中所有偶数的平方，但它有 bug。请指出错误并给出修正后的代码：\n```python\nnums = [1, 2, 3, 4]\nprint([x*x for x in nums if x % 2])\n```"
+ },
+ {
+  "id": "C3",
+  "domain": "qa",
+  "prompt": "有一个员工表 employees(id, name, dept_id, salary)，请写一条 SQL 查询出每个部门工资最高的员工姓名。"
+ },
+ {
+  "id": "I1",
+  "domain": "qa",
+  "prompt": "请只输出一个合法 JSON 对象，不要输出任何其他文字、解释或 Markdown 代码块。该对象有两个键：\"a\" 的值是字符串 \"hello world\" 中单词的个数；\"b\" 的值是字符串 \"abc\" 反转后的结果。"
+ },
+ {
+  "id": "I2",
+  "domain": "qa",
+  "prompt": "请写一句话描写夏天。要求：恰好一句话，不超过 20 个汉字，且句中不得出现「热」字。只输出这句话。"
+ },
+ {
+  "id": "W1",
+  "domain": "qa",
+  "prompt": "用不超过 50 个字概括下面这段话的主要观点（只输出概括本身，不要复述原文）：\n\n大语言模型的推理成本随着上下文长度和生成长度线性增长。为了降低延迟，研究者在两个方向上努力：一是减少每步的计算量，如采用稀疏专家混合（MoE）与低比特量化；二是减少串行步数，如投机解码先由小模型起草多个词、再由大模型一次验证。近年来，扩散语言模型尝试用并行去噪替代逐词生成，但质量仍落后于自回归模型，因此一种折中方案是用块扩散起草、自回归验证。"
+ },
+ {
+  "id": "L1",
+  "domain": "qa",
+  "prompt": "下面是某公司 2024 年固定资产盘点记录的一部分，每条记录包含编号、名称、购买年份、购置价格（万元）和存放楼层：\n\n1. 编号 A-03，激光打印机，2018 年，1.2 万元，2 楼\n2. 编号 B-11，工业交换机，2019 年，3.6 万元，1 楼\n3. 编号 C-07，恒温箱，2021 年，8.5 万元，3 楼\n4. 编号 D-02，示波器，2019 年，5.4 万元，4 楼\n5. 编号 E-15，空压机，2017 年，12.0 万元，地下 1 楼\n6. 编号 F-08，服务器机柜，2020 年，7.8 万元，2 楼\n7. 编号 G-04，三坐标测量仪，2019 年，26.5 万元，1 楼\n8. 编号 H-12，冷藏柜，2022 年，2.3 万元，3 楼\n9. 编号 K-07，频谱分析仪，2020 年，14.6 万元，4 楼\n10. 编号 L-09，电动叉车，2018 年，6.9 万元，1 楼\n11. 编号 M-01，激光切割机，2021 年，31.2 万元，地下 1 楼\n12. 编号 N-06，备用发电机，2019 年，18.4 万元，地下 1 楼\n\n问题：编号为 K-07 的设备名称是什么？它的购置价格是多少？"
+ },
+ {
+  "id": "L2",
+  "domain": "qa",
+  "prompt": "下面是某公司 2024 年固定资产盘点记录的一部分，每条记录包含编号、名称、购买年份、购置价格（万元）和存放楼层：\n\n1. 编号 A-03，激光打印机，2018 年，1.2 万元，2 楼\n2. 编号 B-11，工业交换机，2019 年，3.6 万元，1 楼\n3. 编号 C-07，恒温箱，2021 年，8.5 万元，3 楼\n4. 编号 D-02，示波器，2019 年，5.4 万元，4 楼\n5. 编号 E-15，空压机，2017 年，12.0 万元，地下 1 楼\n6. 编号 F-08，服务器机柜，2020 年，7.8 万元，2 楼\n7. 编号 G-04，三坐标测量仪，2019 年，26.5 万元，1 楼\n8. 编号 H-12，冷藏柜，2022 年，2.3 万元，3 楼\n9. 编号 K-07，频谱分析仪，2020 年，14.6 万元，4 楼\n10. 编号 L-09，电动叉车，2018 年，6.9 万元，1 楼\n11. 编号 M-01，激光切割机，2021 年，31.2 万元，地下 1 楼\n12. 编号 N-06，备用发电机，2019 年，18.4 万元，地下 1 楼\n\n问题：2019 年购买的设备中，价格最高的是哪一台？它的存放楼层是几楼？"
+ },
+ {
+  "id": "E_M1",
+  "domain": "ext",
+  "prompt": "求 2^100 除以 7 的余数。请写出计算过程，并以「余数：X」的格式给出最终答案。"
+ },
+ {
+  "id": "E_M2",
+  "domain": "ext",
+  "prompt": "一个数的 3/5 等于 45，这个数是多少？请给出结果。"
+ },
+ {
+  "id": "E_M3",
+  "domain": "ext",
+  "prompt": "等差数列 3, 7, 11, 15, ... 的第 20 项是多少？请给出结果。"
+ },
+ {
+  "id": "E_M4",
+  "domain": "ext",
+  "prompt": "甲、乙两地相距 120 公里。两辆车同时从两地相向而行，速度分别为 40 公里/小时和 20 公里/小时。它们几小时后相遇？请给出结果。"
+ },
+ {
+  "id": "E_M5",
+  "domain": "ext",
+  "prompt": "已知 x + y = 10，x·y = 21，求 x² + y² 的值。请给出结果。"
+ },
+ {
+  "id": "E_M6",
+  "domain": "ext",
+  "prompt": "解方程：2x − 5 = 3x + 1。请给出 x 的值。"
+ },
+ {
+  "id": "E_M7",
+  "domain": "ext",
+  "prompt": "平面上画 3 条直线，最多能把平面分成几个区域？请给出结果。"
+ },
+ {
+  "id": "E_M8",
+  "domain": "ext",
+  "prompt": "求 1 到 100 之间（含 100）所有能被 3 整除的正整数之和。请给出结果。"
+ },
+ {
+  "id": "E_C1",
+  "domain": "ext",
+  "prompt": "下面这段 Python 代码会输出什么？请写出输出结果。\n```python\nprint([i for i in range(5) if i % 2 == 0])\n```"
+ },
+ {
+  "id": "E_C2",
+  "domain": "ext",
+  "prompt": "下面这段 Python 代码会输出什么？请写出输出结果。\n```python\nprint(sum(range(1, 6)))\n```"
+ },
+ {
+  "id": "E_C3",
+  "domain": "ext",
+  "prompt": "下面这段 Python 代码会输出什么？请写出输出结果。\n```python\ndef f(n):\n    return 1 if n <= 1 else n * f(n - 1)\nprint(f(5))\n```"
+ },
+ {
+  "id": "E_C4",
+  "domain": "ext",
+  "prompt": "下面这段 Python 代码会输出什么？请写出输出结果。\n```python\na = [1, 2, 3]\nb = a\nb.append(4)\nprint(len(a))\n```"
+ },
+ {
+  "id": "E_C5",
+  "domain": "ext",
+  "prompt": "下面这段 Python 代码会输出什么？请写出输出结果。\n```python\nprint(list(zip(\"abc\", [1, 2])))\n```"
+ },
+ {
+  "id": "E_C6",
+  "domain": "ext",
+  "prompt": "表 employees(id, name, dept_id, salary)。请写一条 SQL 查询，返回工资严格高于其所在部门平均工资的员工姓名。"
+ },
+ {
+  "id": "E_C7",
+  "domain": "ext",
+  "prompt": "下面这段 Python 代码会输出什么？请写出输出结果。\n```python\nprint(\"ab\" * 2 + \"c\")\n```"
+ },
+ {
+  "id": "E_C8",
+  "domain": "ext",
+  "prompt": "请用 Python 写一个函数 add(a, b)，返回两个数的和。只输出代码。"
+ },
+ {
+  "id": "E_K1",
+  "domain": "ext",
+  "prompt": "在标准大气压下，水的沸点是多少摄氏度？请直接给出数值。"
+ },
+ {
+  "id": "E_K2",
+  "domain": "ext",
+  "prompt": "第一次世界大战于哪一年爆发？请给出年份。"
+ },
+ {
+  "id": "E_K3",
+  "domain": "ext",
+  "prompt": "DNA 双螺旋结构模型是由哪两位科学家提出的？"
+ },
+ {
+  "id": "E_K4",
+  "domain": "ext",
+  "prompt": "地球到太阳的平均距离大约是多少亿公里？请给出数值。"
+ },
+ {
+  "id": "E_L1",
+  "domain": "ext",
+  "prompt": "3 个人 3 天喝 3 桶水，那么 6 个人 6 天喝几桶水？（假设每人每天喝水量相同）请给出结果。"
+ },
+ {
+  "id": "E_L2",
+  "domain": "ext",
+  "prompt": "鸡兔同笼，共有 10 个头、28 只脚。鸡和兔各有多少只？"
+ },
+ {
+  "id": "E_L3",
+  "domain": "ext",
+  "prompt": "已知「所有 A 都是 B」且「有些 B 是 C」，能否必然推出「有些 A 是 C」？请回答能或不能。"
+ },
+ {
+  "id": "E_L4",
+  "domain": "ext",
+  "prompt": "数列 1, 1, 2, 3, 5, 8, ... 的下一项是多少？请给出结果。"
+ },
+ {
+  "id": "long_01",
+  "domain": "long",
+  "prompt": "Large language models have become a central tool in modern computing. They are trained on vast corpora of text, learning statistical patterns that allow them to generate fluent language, answer questions, translate between languages, and write software. Inference cost, however, grows with context length and generation length. To reduce latency, researchers work in two directions: reducing the computation performed at each step, for example through sparse mixture-of-experts layers and low-bit quantization, and reducing the number of sequential steps, for example with speculative decoding in which a small model drafts several tokens and a large model verifies them in one pass. Diffusion-based language models offer another route: they generate blocks of tokens in parallel, trading some quality for a much smaller number of sequential steps. Recent systems combine block diffusion drafting with autoregressive verification and report substantial speedups on commodity hardware. Memory bandwidth is often the binding constraint during single-stream decoding, because every generated token requires reading the active model weights once. This is why quantization, caching, and batching are so important in practice. A typical serving stack therefore combines a paged attention kernel, a prefix cache that reuses computations across requests, and a scheduler that batches multiple sequences together to amortize weight reads. Measuring the real end-to-end latency of such a system requires careful benchmarking: repeated runs, warm-up steps, and median rather than best-case numbers, because operating-system scheduling and thermal effects can easily move a single measurement by several percent."
+ },
+ {
+  "id": "long_02",
+  "domain": "long",
+  "prompt": "人工智能正在改变我们工作和学习的方式。近年来，大语言模型在自然语言理解、代码生成、数学推理等任务上取得了显著进展。这些模型通常包含数百亿甚至上千亿参数，推理时需要大量的显存和内存带宽。为了在普通硬件上部署，工程师们发展出多种技术：一是模型量化，例如把权重从十六位浮点数压缩到四位甚至更低；二是专家混合架构，通过稀疏激活使每个词元只经过少部分专家；三是缓存与复用技术，例如键值缓存、前缀缓存和提示词缓存，避免重复计算。与此同时，检索增强生成把外部知识库引入模型，使回答更加准确和及时。多模态模型还能够理解图像、音频和视频，进一步拓宽了应用范围。然而，模型的广泛应用也带来了能耗、隐私和版权等方面的担忧。如何在提升能力的同时控制成本、保证安全，是产业界和学术界共同面对的问题。"
+ }
+]
