@@ -3,7 +3,7 @@
 > 更新时间：2027-01-02 11:58 · 仓库 HEAD 以 `git log -1` / `origin/dev` 最新为准（本文件随每次提交更新）
 > 当前状态：**M19 已完成并验收，M20+ 路线图 v2 已定稿，下一步 M20.1 尚未开始。**
 
-## 窗口拆分（2027-01-02 定，操作手册在桌面 `C:\Users\pamphile\Desktop\LLaDA3-窗口指令\`）
+## 窗口拆分（2027-01-02 定，操作手册在桌面 `C:\Users\pamphile\Desktop\LLaDA3-ROCm 窗口任务手册\`）
 
 后续不再用长对话，按 4 个窗口推进；每个窗口的开场白/任务/退出条件/交接清单在桌面手册的 `01–04` 文件里（本仓库只存状态）。
 当前对话 = `L3-00 归档 M15–M19`。
@@ -17,7 +17,7 @@
 
 ## 新窗口开场怎么说（直接复制）
 
-> 接 LLaDA3-ROCm 项目。先读 `C:/LLaDA3-ROCm/worktrees/dev/docs/HANDOFF.md`，再读桌面手册 `C:\Users\pamphile\Desktop\LLaDA3-窗口指令\` 里对应窗口的文件（含开场白/任务/退出条件），按里面的「下一步」继续。
+> 接 LLaDA3-ROCm 项目。先读 `C:/LLaDA3-ROCm/worktrees/dev/docs/HANDOFF.md`，再读桌面手册 `C:\Users\pamphile\Desktop\LLaDA3-ROCm 窗口任务手册\` 里对应窗口的文件（含开场白/任务/退出条件），按里面的「下一步」继续。
 
 （每个窗口的完整开场白在桌面手册 `01`–`04` 文件的「开场白」小节，优先复制那里面的。）
 
