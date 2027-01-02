@@ -382,3 +382,4 @@ E:\LLaDA3-ROCm\                 # 项目根（不进 git）
 - 底座 Ling-3.2-air：https://huggingface.co/inclusionAI/Ling-3.2-air
 - 社区工作/借鉴清单（R1–R11）：[COMMUNITY_REFS.md](COMMUNITY_REFS.md)
 - 后续优化路线 M20+：[ROADMAP_M20.md](ROADMAP_M20.md)
+- 会话交接单（新窗口入口）：[HANDOFF.md](HANDOFF.md)

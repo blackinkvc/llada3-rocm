@@ -86,6 +86,7 @@ python E:\LLaDA3-ROCm\repo\probe\disk_speed.py --path C:\Users\pamphile\AppData\
 ## 文档
 
 - [docs/PLAN.md](docs/PLAN.md) — 项目计划 v0.2（目标、事实、技术方案、里程碑、风险、checklist）
+- [docs/HANDOFF.md](docs/HANDOFF.md) — **会话交接单**：新开对话窗口先读这个（现状、下一步、常用命令、红线）
 - [docs/ROADMAP_M20.md](docs/ROADMAP_M20.md) — 后续优化路线（M20+）：步骤、目标 tok/s、验收门禁、发布计划
 - [docs/COMMUNITY_REFS.md](docs/COMMUNITY_REFS.md) — 社区工作调研与借鉴标注（R1–R11，含许可/使用规则）
 - [docs/M19_REPORT.md](docs/M19_REPORT.md) — 非对称 W4 g32 + KDA W8 + detokenize 修复（最新报告）
