@@ -41,8 +41,11 @@ def _logits_equal(a_list, b_list):
 def test_resident_q4_matches_streaming_q4(monkeypatch):
     # M19: resident layers quantise the KDA projections to int8 (KDA W8);
     # the streaming runtime cannot (weights are materialised per forward).
+    # M22.1: resident layers also quantise the dense L0-1 MLP and the shared
+    # experts to int8 row-wise; the streaming runtime keeps bf16.
     # This test is about cache policy only -> pin the same bf16 projections.
     monkeypatch.setenv("LLADA3_NO_KDA_W8", "1")
+    monkeypatch.setenv("LLADA3_NO_NONEXPERT_W8", "1")
     from llada3_rocm.stream_model import StreamingLLaDA3, greedy_generate
 
     # streaming: reload non-experts every forward, global LRU of 16 experts
@@ -165,6 +168,45 @@ def test_fused_gemv_path_matches_within_ulp():
     diff = _logits_equal(logits_a, logits_b)
     assert diff <= 0.0625, f"fused GEMV logits diff too large: {diff}"
     assert len(rt_new._expert_graphs) > 0  # graphs were actually captured
+
+
+@pytest.mark.skipif(not _have_q4(2), reason="q4 layer 2 not quantized / no GPU")
+def test_nonexpert_w8_install_and_gemv_ulp(monkeypatch):
+    """M22.1: dense L0-1 MLP + shared experts become _W8Linear in resident mode.
+
+    The single-token int8 row-GEMV must match the dequantised-bf16 linear to
+    <= 1 bf16 ulp (fp32 accumulation order differs), and the switch must
+    restore plain bf16 linears.
+    """
+    from llada3_rocm.stream_model import StreamingLLaDA3, _W8Linear
+
+    kw = dict(shard_dir=SHARD_DIR, layer_limit=3, q4_dir=Q4_DIR,
+              per_layer_cache=64, expert_cache=256, resident_layers=True)
+    rt = StreamingLLaDA3(**kw)
+    # 2 dense layers + 1 shared expert x 3 linears each
+    assert rt.nonexpert_w8_modules == 9
+    targets = [rt.layers[0].mlp, rt.layers[1].mlp, rt.layers[2].mlp.shared_experts]
+    for mlp in targets:
+        for name in ("gate_proj", "up_proj", "down_proj"):
+            mod = getattr(mlp, name)
+            assert isinstance(mod, _W8Linear), f"{name} not W8"
+            g = torch.Generator(device="cuda").manual_seed(1)
+            x = torch.randn((1, 1, mod.in_features), dtype=torch.bfloat16,
+                            device="cuda", generator=g)
+            with torch.inference_mode():
+                fast = mod(x)
+                w = (mod.w8.float() * mod.scale[:, None]).to(torch.bfloat16)
+                ref = torch.nn.functional.linear(x, w, None)
+            d = (fast.float() - ref.float()).abs().max().item()
+            assert d <= 0.0625, f"{name} diff {d}"
+    del rt
+    torch.cuda.empty_cache()
+
+    monkeypatch.setenv("LLADA3_NO_NONEXPERT_W8", "1")
+    rt2 = StreamingLLaDA3(**kw)
+    assert rt2.nonexpert_w8_modules == 0
+    assert isinstance(rt2.layers[0].mlp.gate_proj, torch.nn.Linear)
+    assert isinstance(rt2.layers[2].mlp.shared_experts.gate_proj, torch.nn.Linear)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="no GPU")

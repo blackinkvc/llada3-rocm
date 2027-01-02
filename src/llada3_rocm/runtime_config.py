@@ -40,6 +40,8 @@ SWITCHES = [
      "int8 row-wise lm_head GEMV for single-token logits (M18c)"),
     ("kda_w8", "LLADA3_NO_KDA_W8", True, True,
      "int8 row-wise KDA projections q/k/v/f/g/o (M19)"),
+    ("nonexpert_w8", "LLADA3_NO_NONEXPERT_W8", True, True,
+     "int8 row-wise dense L0-1 MLP + 40 shared experts (M22.1)"),
     ("rmsnorm_fast", "LLADA3_NO_RMSNORM_FAST", True, True,
      "single Triton RMSNorm kernel fast path (M18)"),
     ("kda_graph", "LLADA3_NO_KDA_GRAPH", True, True,
@@ -91,6 +93,7 @@ def _parse_gemv(env, name, default):
 class RuntimeConfig:
     lm_head_w8: bool = True
     kda_w8: bool = True
+    nonexpert_w8: bool = True
     rmsnorm_fast: bool = True
     kda_graph: bool = True
     mla_graph: bool = True

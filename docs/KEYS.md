@@ -154,6 +154,9 @@ MLA 层共 6 个 attention 键 + 2 norm + 与 MoE 层相同的 gate/shared/专�
 |---|---|---|---|
 | `lm_head_w8` | `LLADA3_NO_LMHEAD_W8` | 开（`=1` 关闭） | lm_head int8 行级 GEMV（M18c） |
 | `kda_w8` | `LLADA3_NO_KDA_W8` | 开（`=1` 关闭） | KDA 6 个投影 int8 行级（M19） |
+| `nonexpert_w8` | `LLADA3_NO_NONEXPERT_W8` | 开（`=1` 关闭） | dense L0–1 MLP + 40 个 shared expert int8 行级（M22.1） |
+| `prefill_w4_gemm` | `LLADA3_NO_PREFILL_W4_GEMM` | 开（`=1` 关闭） | prefill 专家 grouped W4 GEMM（M21.2；关闭回退解包+linear） |
+| `arena_split` | `LLADA3_NO_ARENA_SPLIT` | 开（`=1` 关闭） | packed arena 每层独立分配（M21.2b） |
 | `rmsnorm_fast` | `LLADA3_NO_RMSNORM_FAST` | 开（`=1` 关闭） | 单 Triton kernel RMSNorm 快路径（M18） |
 | `kda_graph` | `LLADA3_NO_KDA_GRAPH` | 开（`=1` 关闭） | 35 个 KDA 层逐层 decode 图（M15） |
 | `mla_graph` | `LLADA3_NO_MLA_GRAPH` | 开（`=1` 关闭） | 7 个 MLA 层逐层 decode 图（M18b） |

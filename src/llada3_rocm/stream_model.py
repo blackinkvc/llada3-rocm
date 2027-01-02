@@ -621,6 +621,20 @@ class PackedExpertArena:
         raise RuntimeError("packed arena: experts are loaded through the packed paths")
 
 
+def _w8_launch_cfg(rows: int, k: int) -> Tuple[int, int]:
+    """Triton W8 row-GEMV launch config for a [rows, k] int8 weight (M19/M22.1).
+
+    Returns ``(block_k, num_warps)`` or ``(0, 0)`` when no power-of-two
+    block_k <= 512 divides ``k`` (the kernel needs a static loop bound).
+    """
+    bk, nw = (512, 2) if rows >= k else (256, 4)
+    if k % bk:
+        bk = next((b for b in (256, 128, 64, 32) if k % b == 0), 0)
+        if not bk:
+            return 0, 0
+    return bk, nw
+
+
 class _W8Linear(nn.Module):
     """M19: row-wise int8 weight for single-token decode, bf16 fallback otherwise.
 
@@ -882,6 +896,11 @@ class StreamingLLaDA3:
             _t = time.perf_counter()
             self._install_kda_w8_projections()
             self.init_timings["kda_w8"] = time.perf_counter() - _t
+            # M22.1: int8 rows for the dense L0-1 MLP + 40 shared experts
+            # (also before graph capture: the decode graphs record the GEMVs)
+            _t = time.perf_counter()
+            self._install_nonexpert_w8()
+            self.init_timings["nonexpert_w8"] = time.perf_counter() - _t
             install_hooks = False
         if install_hooks is None:
             install_hooks = True
@@ -2014,11 +2033,9 @@ class StreamingLLaDA3:
                 if w.device.type != "cuda" or w.dim() != 2:
                     continue
                 rows, k = int(w.shape[0]), int(w.shape[1])
-                bk, nw = (512, 2) if rows >= k else (256, 4)
-                if k % bk:
-                    bk = next((b for b in (256, 128, 64, 32) if k % b == 0), 0)
-                    if not bk:
-                        continue
+                bk, nw = _w8_launch_cfg(rows, k)
+                if not bk:
+                    continue
                 try:
                     wq, sc = _quant.quantize_w8_rowwise(w.detach(), chunk=4096)
                     setattr(attn, name, _W8Linear(wq, sc, block_k=bk, num_warps=nw))
@@ -2028,6 +2045,65 @@ class StreamingLLaDA3:
                           f"{type(exc).__name__}: {exc}", file=sys.stderr)
         self.kda_w8_seconds = time.time() - t0
         self.kda_w8_modules = n
+        return n
+
+    # ---- M22.1: int8 dense L0-1 MLP + shared experts ---------------------
+    def _install_nonexpert_w8(self) -> int:
+        """Quantise the bf16 non-expert MLPs to row-wise int8 (M22.1).
+
+        Targets: the dense MLPs of the first ``first_k_dense_replace`` (2)
+        layers and the 40 routed layers' ``shared_experts`` MLP -- 3 linears
+        each (gate/up/down), 126 matrices, ~661 MB of bf16 weights that are
+        read once per decode step and reused for every token.  They are
+        replaced by :class:`_W8Linear` (single-token decode runs the int8
+        row-GEMV; prefill/multi-token dequantises and uses the bf16 linear).
+        Must run after ``materialize_nonexperts`` and before any graph is
+        captured.  ``LLADA3_NO_NONEXPERT_W8=1`` disables.
+        """
+        self.nonexpert_w8_seconds = 0.0
+        self.nonexpert_w8_modules = 0
+        self.nonexpert_w8_saved_bytes = 0
+        if (self.device.type != "cuda" or not self.resident_layers
+                or not self.rc.nonexpert_w8):
+            return 0
+        t0 = time.time()
+        targets = []
+        n_dense = min(int(getattr(self.config, "first_k_dense_replace", 0) or 0),
+                      self.num_layers)
+        for li in range(n_dense):
+            mlp = self.layers[li].mlp
+            if not hasattr(mlp, "gate"):  # plain LLaDA3MoeMLP dense layer
+                targets.append((f"layers.{li}.mlp", mlp))
+        for li in range(n_dense, self.num_layers):
+            se = getattr(self.layers[li].mlp, "shared_experts", None)
+            if se is not None:
+                targets.append((f"layers.{li}.mlp.shared_experts", se))
+        n = 0
+        saved = 0
+        for tag, mlp in targets:
+            for name in ("gate_proj", "up_proj", "down_proj"):
+                lin = getattr(mlp, name, None)
+                if not isinstance(lin, nn.Linear):
+                    continue
+                w = lin.weight
+                if w.device.type != "cuda" or w.dim() != 2:
+                    continue
+                rows, k = int(w.shape[0]), int(w.shape[1])
+                bk, nw = _w8_launch_cfg(rows, k)
+                if not bk:
+                    continue
+                try:
+                    wq, sc = _quant.quantize_w8_rowwise(w.detach(), chunk=4096)
+                    saved += (w.numel() * w.element_size()
+                              - (wq.numel() + sc.numel() * sc.element_size()))
+                    setattr(mlp, name, _W8Linear(wq, sc, block_k=bk, num_warps=nw))
+                    n += 1
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[rt] nonexpert W8 skipped for {tag} {name}: "
+                          f"{type(exc).__name__}: {exc}", file=sys.stderr)
+        self.nonexpert_w8_seconds = time.time() - t0
+        self.nonexpert_w8_modules = n
+        self.nonexpert_w8_saved_bytes = int(saved)
         return n
 
     def _make_kda_graph_state(self, layer_idx: int) -> dict:
